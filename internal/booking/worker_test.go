@@ -79,3 +79,69 @@ func TestWorkerLimitsProviderRetries(t *testing.T) {
 		t.Fatalf("expected three attempts then action needed, calls %d, got %+v, %v", calls, saved, err)
 	}
 }
+
+func TestWorkerContinuesCheckpointedPagesWithoutUsingRetryBudget(t *testing.T) {
+	s, ctx := testStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	job := submitFixture(t, ctx, s, "shop-a", now)
+	calls := 0
+	worker := NewWorker(s, testProcessor{
+		read: func(context.Context, Source) (string, error) {
+			calls++
+			if calls <= 4 {
+				return "", ErrMorePages
+			}
+			return "complete-evidence", nil
+		},
+	})
+	worker.now = func() time.Time { return now }
+	for i := 0; i < 5; i++ {
+		if ran, err := worker.RunOne(ctx, "shop-a"); !ran || err != nil {
+			t.Fatalf("stage continuation %d: %t, %v", i, ran, err)
+		}
+		now = now.Add(time.Minute)
+	}
+	saved, err := s.Get(ctx, "shop-a", job.ID)
+	if err != nil || saved.Stage != StageDraft || saved.EvidenceID != "complete-evidence" || calls != 5 {
+		t.Fatalf("failed to finish reading: %+v, %v, calls %d", saved, err, calls)
+	}
+}
+
+func TestEvidenceDispatchRotatesShopsAndLeavesDraftStagesReady(t *testing.T) {
+	s, ctx := testStore(t)
+	now := time.Now().UTC()
+	a := submitFixture(t, ctx, s, "shop-a", now)
+	b := submitFixture(t, ctx, s, "shop-b", now)
+	if _, err := s.Submit(ctx, Source{ShopID: "shop-a", GroupID: "second", Version: fixtureVersion}, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var sequence []string
+	worker := NewWorker(s, testProcessor{
+		read: func(_ context.Context, source Source) (string, error) {
+			sequence = append(sequence, source.ShopID)
+			return "evidence-for-" + source.GroupID, nil
+		},
+		draft: func(context.Context, Source, string) (string, error) {
+			t.Fatal("OCR pilot picked up a draft stage")
+			return "", nil
+		},
+	})
+	dispatch := evidenceDispatcher{worker: worker}
+	for i := 0; i < 3; i++ {
+		if ran, err := dispatch.run(ctx); !ran || err != nil {
+			t.Fatalf("dispatch %d: %t %v", i, ran, err)
+		}
+	}
+	if len(sequence) != 3 || sequence[0] != "shop-a" || sequence[1] != "shop-b" || sequence[2] != "shop-a" {
+		t.Fatalf("unfair turn order: %v", sequence)
+	}
+	if ran, err := dispatch.run(ctx); ran || err != nil {
+		t.Fatalf("drafts should not count as OCR work: %t %v", ran, err)
+	}
+	for _, original := range []Job{a, b} {
+		saved, err := s.Get(ctx, original.Source.ShopID, original.ID)
+		if err != nil || saved.Stage != StageDraft || saved.Status != StatusQueued {
+			t.Fatalf("completed OCR did not leave a ready draft stage: %+v %v", saved, err)
+		}
+	}
+}

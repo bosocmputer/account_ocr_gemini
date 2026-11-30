@@ -31,6 +31,7 @@ type Handlers struct {
 func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.POST("/jobs", h.submit)
 	routes.GET("/jobs/:id", h.job)
+	routes.GET("/jobs/:id/evidence", h.evidence)
 	routes.GET("/batches/:id", h.batch)
 }
 
@@ -129,6 +130,62 @@ func (h Handlers) job(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, job)
+}
+
+type pageEvidenceView struct {
+	PageRef
+	Reading *ExtractedPage `json:"reading,omitempty"`
+}
+
+func (h Handlers) evidence(c *gin.Context) {
+	shopID := c.Query("shopid")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	offset, offsetErr := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "20"))
+	if offsetErr != nil || limitErr != nil || offset < 0 || limit < 1 || limit > 20 {
+		writeError(c, ErrInput)
+		return
+	}
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if job.EvidenceID == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "evidence_pending"})
+		return
+	}
+	evidence, err := h.Store.GetEvidence(ctx, shopID, job.EvidenceID)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if evidence.Source != job.Source {
+		writeError(c, ErrNotFound)
+		return
+	}
+	start := min(offset, len(evidence.Pages))
+	stop := min(start+limit, len(evidence.Pages))
+	pages := make([]pageEvidenceView, 0, stop-start)
+	for _, ref := range evidence.Pages[start:stop] {
+		view := pageEvidenceView{PageRef: ref}
+		if ref.ReadID != "" {
+			reading, err := h.Store.GetPage(ctx, shopID, ref.ReadID)
+			if err != nil {
+				writeError(c, err)
+				return
+			}
+			view.Reading = &reading
+		}
+		pages = append(pages, view)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"evidence_id": evidence.ID, "model": evidence.Model, "schema": evidence.Schema,
+		"pages": pages, "total": len(evidence.Pages),
+	})
 }
 
 func (h Handlers) batch(c *gin.Context) {

@@ -30,6 +30,8 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 		{Keys: bson.D{{Key: "job_id", Value: 1}}, Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}}},
 		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "lease_until", Value: 1}}},
+		{Keys: bson.D{{Key: "stage", Value: 1}, {Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}}},
+		{Keys: bson.D{{Key: "stage", Value: 1}, {Key: "status", Value: 1}, {Key: "lease_until", Value: 1}}},
 	})
 	if err != nil {
 		return err
@@ -71,17 +73,27 @@ func (s *Store) Get(ctx context.Context, shopID, jobID string) (Job, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, shopID string, now time.Time, duration time.Duration) (Lease, error) {
+	return s.claim(ctx, shopID, "", now, duration)
+}
+
+func dueJobs(now time.Time, stage Stage) bson.M {
+	filter := bson.M{"$or": bson.A{
+		bson.M{"status": bson.M{"$in": []Status{StatusQueued, StatusRetryWait}}, "next_attempt_at": bson.M{"$lte": now}},
+		bson.M{"status": StatusRunning, "lease_until": bson.M{"$lte": now}},
+	}}
+	if stage != "" {
+		filter["stage"] = stage
+	}
+	return filter
+}
+
+func (s *Store) claim(ctx context.Context, shopID string, stage Stage, now time.Time, duration time.Duration) (Lease, error) {
 	if !identifier.MatchString(shopID) || duration < time.Millisecond {
 		return Lease{}, ErrInput
 	}
 	now = now.UTC()
-	due := bson.M{
-		"shopid": shopID,
-		"$or": bson.A{
-			bson.M{"status": bson.M{"$in": []Status{StatusQueued, StatusRetryWait}}, "next_attempt_at": bson.M{"$lte": now}},
-			bson.M{"status": StatusRunning, "lease_until": bson.M{"$lte": now}},
-		},
-	}
+	due := dueJobs(now, stage)
+	due["shopid"] = shopID
 	sort := bson.D{{Key: "created_at", Value: 1}, {Key: "job_id", Value: 1}}
 	for range 8 {
 		var job Job
@@ -137,6 +149,12 @@ func (s *Store) Advance(ctx context.Context, lease Lease, resultID string, now t
 func (s *Store) park(ctx context.Context, lease Lease, reason string, now time.Time) error {
 	return s.transition(ctx, lease, now, StatusNeedsAction, reason, "", bson.M{
 		"status": StatusNeedsAction,
+	}, bson.M{"lease_until": ""})
+}
+
+func (s *Store) continueStage(ctx context.Context, lease Lease, now time.Time) error {
+	return s.transition(ctx, lease, now, StatusQueued, "page_checkpoint", "", bson.M{
+		"status": StatusQueued, "stage_attempt": 0, "next_attempt_at": now.UTC(),
 	}, bson.M{"lease_until": ""})
 }
 

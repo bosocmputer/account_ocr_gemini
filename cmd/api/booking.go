@@ -1,0 +1,100 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/bosocmputer/account_ocr_gemini/configs"
+	"github.com/bosocmputer/account_ocr_gemini/internal/booking"
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+	"github.com/bosocmputer/account_ocr_gemini/internal/storage"
+	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+type ocrProcessor struct {
+	*booking.EvidenceReader
+}
+
+func (ocrProcessor) Draft(context.Context, booking.Source, string) (string, error) {
+	return "", &booking.ProcessingError{Code: "draft_worker_required", Retryable: true}
+}
+
+// registerBookingOCR enables the OCR-only pilot on explicit configuration.
+// It authorizes through the existing shop-owner contract.
+func registerBookingOCR(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier) func() {
+	noop := func() {}
+	if os.Getenv("BOOKING_ENABLED") != "true" {
+		return noop
+	}
+	host := strings.TrimSpace(os.Getenv("BOOKING_BLOB_HOST"))
+	if host == "" || configs.BRAIN_MONGO_URI == "" || configs.MAIN_API_URL == "" || configs.GEMINI_API_KEY == "" || configs.OCR_MODEL_NAME == "" {
+		slog.Warn("booking_ocr_configuration_missing")
+		return noop
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	setup, cancelSetup := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelSetup()
+	client, err := mongo.Connect(setup, options.Client().ApplyURI(configs.BRAIN_MONGO_URI))
+	if err != nil {
+		stop()
+		slog.Warn("booking_ocr_mongo_unavailable")
+		return noop
+	}
+	disconnect := func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Disconnect(shutdown)
+	}
+	store := booking.NewStore(client.Database(configs.BRAIN_MONGO_DB))
+	if err := store.EnsureIndexes(setup); err != nil {
+		stop()
+		disconnect()
+		slog.Warn("booking_ocr_store_unavailable")
+		return noop
+	}
+	ocr, err := booking.NewGeminiOCR(ctx, configs.GEMINI_API_KEY, configs.OCR_MODEL_NAME)
+	if err != nil {
+		stop()
+		disconnect()
+		slog.Warn("booking_ocr_provider_unavailable")
+		return noop
+	}
+	catalog := booking.NewCatalog(storage.GetMongoDB().Collection(configs.DOCUMENT_IMAGE_GROUP_COLLECTION), host)
+	fetcher := booking.NewBlobFetcher(catalog)
+	reader := &booking.EvidenceReader{
+		Store: store, Model: configs.OCR_MODEL_NAME, Manifest: catalog.Get, Fetch: fetcher.Fetch, Extract: ocr.Extract,
+	}
+	booking.Handlers{
+		Store: store, Resolve: catalog.Resolve,
+		Authorize: func(ctx context.Context, token, shopID string) error {
+			err := verifier.Verify(ctx, token, shopID)
+			switch {
+			case errors.Is(err, shopbrain.ErrNotOwner):
+				return booking.ErrForbidden
+			case errors.Is(err, shopbrain.ErrUnauthorized):
+				return booking.ErrUnauthenticated
+			default:
+				return err
+			}
+		},
+	}.Register(router.Group("/api/v1/booking"))
+	worker := booking.NewWorker(store, ocrProcessor{EvidenceReader: reader})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.RunEvidence(ctx)
+	}()
+	return func() {
+		stop()
+		<-done
+		_ = ocr.Close()
+		disconnect()
+	}
+}

@@ -146,7 +146,10 @@ func main() {
 	// above these check the caller: the browser's Bearer token is sent to the
 	// main API's /list-shop and only the shop's owner (role 2) gets through.
 	// See internal/shopbrain.
-	brainHandlers := &shopbrain.Handlers{Svc: shopbrain.NewService(shopbrain.NewOwnerVerifier(configs.MAIN_API_URL)), DraftModel: shopbrain.GeminiKnowledgeDraft}
+	ownerVerifier := shopbrain.NewOwnerVerifier(configs.MAIN_API_URL)
+	brainHandlers := &shopbrain.Handlers{Svc: shopbrain.NewService(ownerVerifier), DraftModel: shopbrain.GeminiKnowledgeDraft}
+	closeBooking := registerBookingOCR(billscan, ownerVerifier)
+	defer closeBooking()
 	if configs.BRAIN_MONGO_URI != "" {
 		store := shopbrain.NewMongoFeedback(configs.BRAIN_MONGO_URI, configs.BRAIN_MONGO_DB)
 		brainHandlers.Store, brainHandlers.Tokens, brainHandlers.Knowledge = store, store, store

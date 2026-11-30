@@ -104,3 +104,50 @@ func TestBookingHTTPPersistsBatchAndReportsEachSource(t *testing.T) {
 		t.Fatalf("same submission ID accepted a different payload: %d %s", collision.Code, collision.Body)
 	}
 }
+
+func TestBookingEvidenceEndpointUsesTheJobsOwnPersistedPages(t *testing.T) {
+	store, ctx := testStore(t)
+	job := submitFixture(t, ctx, store, "shop-a", time.Now())
+	router := gin.New()
+	handler := Handlers{
+		Store: store,
+		Authorize: func(_ context.Context, token, shopID string) error {
+			if token == shopID {
+				return nil
+			}
+			return ErrForbidden
+		},
+	}
+	handler.Register(router.Group("/billscan/api/v1/booking"))
+	path := "/jobs/" + job.ID + "/evidence?shopid="
+	rec := requestBooking(router, "GET", path+"shop-a", "shop-a", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("pending evidence: %d %s", rec.Code, rec.Body)
+	}
+	reader := EvidenceReader{
+		Store: store, Model: "test-model",
+		Manifest: func(_ context.Context, s Source) (Manifest, error) {
+			return Manifest{Source: s, Pages: []BlobPage{{ID: "ready"}, {ID: "corrupt"}}}, nil
+		},
+		Fetch: func(_ context.Context, _ string, page BlobPage) (Media, error) {
+			if page.ID == "corrupt" {
+				return Media{}, &ProcessingError{Code: "unsupported_media"}
+			}
+			return Media{Type: "image/png", Data: []byte("invoice")}, nil
+		},
+		Extract: func(context.Context, Media) (ExtractedPage, error) { return fixtureExtractedPage(), nil },
+	}
+	w := NewWorker(store, testProcessor{read: reader.Read})
+	if ran, err := w.RunOne(ctx, "shop-a"); !ran || err != nil {
+		t.Fatalf("evidence worker: %t %v", ran, err)
+	}
+	rec = requestBooking(router, "GET", path+"shop-a", "shop-a", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "B-020") ||
+		!strings.Contains(rec.Body.String(), "unsupported_media") {
+		t.Fatalf("evidence and per-file issue must be visible: %d %s", rec.Code, rec.Body)
+	}
+	rec = requestBooking(router, "GET", path+"shop-b", "shop-b", "")
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "B-020") {
+		t.Fatalf("cross-shop evidence: %d %s", rec.Code, rec.Body)
+	}
+}

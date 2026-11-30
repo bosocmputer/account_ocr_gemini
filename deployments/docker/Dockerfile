@@ -24,10 +24,10 @@ COPY configs/ configs/
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o main ./cmd/api
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.23
 
-# Install ca-certificates for HTTPS
-RUN apk --no-cache add ca-certificates
+# HTTPS CA certificates and page extraction for the booking OCR pipeline.
+RUN apk --no-cache add ca-certificates poppler-utils
 
 # Create app directory
 WORKDIR /root/
