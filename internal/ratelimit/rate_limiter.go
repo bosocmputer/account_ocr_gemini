@@ -3,6 +3,7 @@
 package ratelimit
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -30,44 +31,36 @@ func NewRateLimiter(maxTokens int, refillRate time.Duration) *RateLimiter {
 
 // Wait blocks until a token is available
 func (rl *RateLimiter) Wait() {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	_ = rl.WaitContext(context.Background())
+}
 
-	// Refill tokens based on time elapsed
-	now := time.Now()
-	elapsed := now.Sub(rl.lastRefillTime)
-	tokensToAdd := int(elapsed / rl.refillRate)
-
-	if tokensToAdd > 0 {
-		rl.tokens += tokensToAdd
-		if rl.tokens > rl.maxTokens {
-			rl.tokens = rl.maxTokens
+// WaitContext reserves one token or returns when the caller is canceled.
+func (rl *RateLimiter) WaitContext(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		rl.lastRefillTime = now
-	}
-
-	// Wait until we have a token
-	for rl.tokens <= 0 {
-		rl.mu.Unlock()
-		time.Sleep(100 * time.Millisecond)
 		rl.mu.Lock()
-
-		// Refill again after waiting
-		now = time.Now()
-		elapsed = now.Sub(rl.lastRefillTime)
-		tokensToAdd = int(elapsed / rl.refillRate)
-
-		if tokensToAdd > 0 {
-			rl.tokens += tokensToAdd
-			if rl.tokens > rl.maxTokens {
-				rl.tokens = rl.maxTokens
-			}
+		now := time.Now()
+		if tokensToAdd := int(now.Sub(rl.lastRefillTime) / rl.refillRate); tokensToAdd > 0 {
+			rl.tokens = min(rl.tokens+tokensToAdd, rl.maxTokens)
 			rl.lastRefillTime = now
 		}
+		if rl.tokens > 0 {
+			rl.tokens--
+			rl.mu.Unlock()
+			return nil
+		}
+		delay := rl.lastRefillTime.Add(rl.refillRate).Sub(now)
+		rl.mu.Unlock()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
-
-	// Consume one token
-	rl.tokens--
 }
 
 // Global rate limiter for Gemini API
@@ -81,4 +74,8 @@ var globalRateLimiter = NewRateLimiter(12, 5*time.Second)
 // WaitForRateLimit waits if we're hitting rate limits
 func WaitForRateLimit() {
 	globalRateLimiter.Wait()
+}
+
+func WaitForRateLimitContext(ctx context.Context) error {
+	return globalRateLimiter.WaitContext(ctx)
 }
