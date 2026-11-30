@@ -88,6 +88,44 @@ func TestBookingCurrentJobUsesTheCanonicalSourceVersion(t *testing.T) {
 	}
 }
 
+func TestBookingRetriesUnreadySourceWithTheSameSubmissionID(t *testing.T) {
+	s, _ := testStore(t)
+	ready := false
+	router := gin.New()
+	Handlers{
+		Store: s, Authorize: func(context.Context, string, string) error { return nil },
+		Resolve: func(_ context.Context, shop string, groups []string) (map[string]Source, error) {
+			found := map[string]Source{}
+			for _, group := range groups {
+				if group == "group-first" || ready {
+					found[group] = Source{ShopID: shop, GroupID: group, Version: fixtureVersion}
+				}
+			}
+			return found, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
+
+	const body = `{"shopid":"shop-a","submission_id":"same-batch","retry_unready":true,"groups":[{"group_id":"group-first"},{"group_id":"group-later"}]}`
+	receive := func() Batch {
+		t.Helper()
+		response := requestBooking(router, "POST", "/jobs", "owner", body)
+		var batch Batch
+		if err := json.Unmarshal(response.Body.Bytes(), &batch); response.Code != http.StatusAccepted || err != nil || len(batch.Outcomes) != 2 {
+			t.Fatalf("submission result: %d %s %v", response.Code, response.Body, err)
+		}
+		return batch
+	}
+	first := receive()
+	if first.Outcomes[1].ErrorCode != "source_not_ready" || first.Outcomes[0].JobID == "" {
+		t.Fatalf("wrong initial outcomes: %+v", first.Outcomes)
+	}
+	ready = true
+	retry := receive()
+	if retry.ID != first.ID || retry.Outcomes[0] != first.Outcomes[0] || retry.Outcomes[1].ErrorCode != "" || retry.Outcomes[1].JobID == "" {
+		t.Fatalf("retry changed accepted jobs or failed to recover: %+v / %+v", first, retry)
+	}
+}
+
 func TestBookingHTTPPersistsBatchAndReportsEachSource(t *testing.T) {
 	s, _ := testStore(t)
 	router := gin.New()

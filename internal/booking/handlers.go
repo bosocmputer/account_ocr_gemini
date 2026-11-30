@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ type Handlers struct {
 func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.POST("/jobs", h.submit)
 	routes.GET("/jobs", h.currentJob)
+	routes.POST("/jobs/status", h.sourceStatus)
 	routes.GET("/jobs/:id", h.job)
 	routes.PUT("/jobs/:id/grouping", h.grouping)
 	routes.GET("/jobs/:id/evidence", h.evidence)
@@ -55,6 +57,7 @@ type submitRequest struct {
 	ShopID       string         `json:"shopid"`
 	SubmissionID string         `json:"submission_id"`
 	Groups       []GroupRequest `json:"groups"`
+	RetryUnready bool           `json:"retry_unready,omitempty"`
 }
 
 func (h Handlers) submit(c *gin.Context) {
@@ -69,8 +72,8 @@ func (h Handlers) submit(c *gin.Context) {
 		return
 	}
 	known := outcomeByGroup(batch)
-	if len(known) < len(batch.Groups) {
-		if err := h.acceptMissing(ctx, batch, known); err != nil {
+	if len(known) < len(batch.Groups) || (req.RetryUnready && slices.ContainsFunc(batch.Outcomes, func(outcome Outcome) bool { return outcome.ErrorCode == "source_not_ready" })) {
+		if err := h.acceptMissing(ctx, batch, known, req.RetryUnready); err != nil {
 			writeError(c, err)
 			return
 		}
@@ -103,10 +106,10 @@ func readBookingRequest(c *gin.Context, target any) bool {
 	return true
 }
 
-func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[string]Outcome) error {
-	pending := make([]string, 0, len(batch.Groups)-len(known))
+func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[string]Outcome, retry bool) error {
+	pending := make([]string, 0, len(batch.Groups))
 	for _, group := range batch.Groups {
-		if _, ok := known[group.GroupID]; !ok {
+		if outcome, ok := known[group.GroupID]; !ok || (retry && outcome.ErrorCode == "source_not_ready") {
 			pending = append(pending, group.GroupID)
 		}
 	}
@@ -115,7 +118,7 @@ func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[stri
 		return err
 	}
 	for _, group := range batch.Groups {
-		if _, exists := known[group.GroupID]; exists {
+		if prior, exists := known[group.GroupID]; exists && !(retry && prior.ErrorCode == "source_not_ready") {
 			continue
 		}
 		outcome := Outcome{GroupID: group.GroupID}

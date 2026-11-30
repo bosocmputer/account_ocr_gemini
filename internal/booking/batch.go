@@ -91,10 +91,16 @@ func (s *Store) GetBatch(ctx context.Context, shopID, batchID string) (Batch, er
 }
 
 func (s *Store) recordOutcome(ctx context.Context, batch Batch, outcome Outcome) error {
-	_, err := s.batches.UpdateOne(ctx, bson.M{
+	result, err := s.batches.UpdateOne(ctx, bson.M{
 		"shopid": batch.ShopID, "batch_id": batch.ID, "groups.group_id": outcome.GroupID,
 		"outcomes.group_id": bson.M{"$ne": outcome.GroupID},
 	}, bson.M{"$push": bson.M{"outcomes": outcome}})
+	if err == nil && result.MatchedCount == 0 && outcome.ErrorCode != "source_not_ready" {
+		_, err = s.batches.UpdateOne(ctx, bson.M{
+			"shopid": batch.ShopID, "batch_id": batch.ID,
+			"outcomes": bson.M{"$elemMatch": bson.M{"group_id": outcome.GroupID, "error_code": "source_not_ready"}},
+		}, bson.M{"$set": bson.M{"outcomes.$": outcome}})
+	}
 	return err
 }
 
