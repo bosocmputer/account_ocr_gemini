@@ -145,6 +145,18 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if count, err := ledger.CountDocuments(ctx, bson.M{"shopid": "shop-a"}); err != nil || count != 1 {
 		t.Fatalf("number of actual GL records: %d, %v", count, err)
 	}
+	// A group can be opened again after its source changes. Recovery still
+	// finds the previously reserved attempt from the old source version.
+	if _, err := s.Submit(ctx, Source{ShopID: "shop-a", GroupID: job.Source.GroupID, Version: strings.Repeat("b", 64)}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	search := "/saves?shopid=shop-a&group_id=" + job.Source.GroupID
+	if rec := requestBooking(router, "GET", search, "shop-a", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), attempt.ID) || !strings.Contains(rec.Body.String(), job.ID) {
+		t.Fatalf("missing saved result for original group: %d %s", rec.Code, rec.Body)
+	}
+	if rec := requestBooking(router, "GET", search, "shop-b", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-shop saved result: %d %s", rec.Code, rec.Body)
+	}
 	if rec := requestBooking(router, "POST", path+"/actions", "shop-a", request); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "confirmed") {
 		t.Fatalf("same save intent was reopened: %d %s", rec.Code, rec.Body)
 	}

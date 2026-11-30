@@ -44,6 +44,7 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
 	}
 	if h.ReviewActor != nil && h.Ledger != nil {
+		routes.GET("/saves", h.groupSaves)
 		routes.POST("/jobs/:id/documents/:document_id/actions", h.documentAction)
 		routes.POST("/jobs/:id/documents/:document_id/confirmations", h.confirmation)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const (
@@ -46,6 +47,43 @@ func (j Job) saveFor(documentID string) *SaveAttempt {
 		}
 	}
 	return nil
+}
+
+type groupSave struct {
+	JobID string      `json:"job_id"`
+	Save  SaveAttempt `json:"save"`
+}
+
+func (h Handlers) groupSaves(c *gin.Context) {
+	shopID, groupID := c.Query("shopid"), c.Query("group_id")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	if !identifier.MatchString(groupID) {
+		writeError(c, ErrInput)
+		return
+	}
+	ctx := c.Request.Context()
+	filter := bson.M{"shopid": shopID, "group_id": groupID, "save_attempts.0": bson.M{"$exists": true}}
+	cursor, err := h.Store.jobs.Find(ctx, filter, options.Find().
+		SetSort(bson.D{{Key: "updated_at", Value: -1}}).
+		SetProjection(bson.M{"_id": 0, "job_id": 1, "save_attempts": 1}))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	var jobs []Job
+	if err := cursor.All(ctx, &jobs); err != nil {
+		writeError(c, err)
+		return
+	}
+	attempts := make([]groupSave, 0)
+	for _, job := range jobs {
+		for _, attempt := range job.SaveAttempts {
+			attempts = append(attempts, groupSave{JobID: job.ID, Save: attempt})
+		}
+	}
+	c.JSON(http.StatusOK, attempts)
 }
 
 func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt SaveAttempt) (SaveAttempt, bool, error) {
