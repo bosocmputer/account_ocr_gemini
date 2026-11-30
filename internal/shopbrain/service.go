@@ -43,15 +43,20 @@ func LoadFromMongo(ctx context.Context, shopID string) (*Brain, error) {
 // Brain returns the shop's brain, from cache unless refresh is set.
 // Concurrent requests for the same shop share one build.
 func (s *Service) Brain(ctx context.Context, shopID string, refresh bool) (*Brain, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !refresh {
-		s.mu.Lock()
-		b := s.cache[shopID]
-		s.mu.Unlock()
-		if b != nil && time.Since(b.GeneratedAt) < s.TTL {
+		if b := s.cachedBrain(shopID); b != nil {
 			return b, nil
 		}
 	}
-	v, err, _ := s.sf.Do(shopID, func() (interface{}, error) {
+	result := s.sf.DoChan(shopID, func() (interface{}, error) {
+		if !refresh {
+			if b := s.cachedBrain(shopID); b != nil {
+				return b, nil
+			}
+		}
 		// Detach from the caller so one cancelled page load does not fail the others waiting on it.
 		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Minute)
 		defer cancel()
@@ -64,8 +69,23 @@ func (s *Service) Brain(ctx context.Context, shopID string, refresh bool) (*Brai
 		s.mu.Unlock()
 		return b, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case load := <-result:
+		if load.Err != nil {
+			return nil, load.Err
+		}
+		return load.Val.(*Brain), nil
 	}
-	return v.(*Brain), nil
+}
+
+func (s *Service) cachedBrain(shopID string) *Brain {
+	s.mu.Lock()
+	b := s.cache[shopID]
+	s.mu.Unlock()
+	if b != nil && time.Since(b.GeneratedAt) < s.TTL {
+		return b
+	}
+	return nil
 }
