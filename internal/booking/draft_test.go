@@ -1,0 +1,254 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+	"github.com/gin-gonic/gin"
+)
+
+func bookingEvidenceFixture(t *testing.T, store *Store, ctx context.Context, numbers ...string) (Job, string) {
+	t.Helper()
+	job := submitFixture(t, ctx, store, "shop-a", time.Now())
+	id := evidenceKey(job.Source.ShopID, job.ID)
+	e := Evidence{ID: id, Source: job.Source}
+	for i, number := range numbers {
+		page := fixtureExtractedPage()
+		page.Fields["document_number"] = Observed{State: ObservationFound, Text: number}
+		page.Fields["document_date"] = Observed{State: ObservationFound, Text: "๒๖/๑๑/๒๕๖๙"}
+		page.Fields["subtotal"] = Observed{State: ObservationFound, Text: "100.00 บาท"}
+		page.Fields["vat"] = Observed{State: ObservationFound, Text: "๗.๐๐"}
+		page.Fields["withholding"] = Observed{State: ObservationFound, Text: "0.00"}
+		ref := PageRef{FileID: "sample", FileNumber: 1, PageNumber: i + 1, ReadID: evidenceKey(job.ID, number)}
+		if err := store.putPage(ctx, job.Source.ShopID, ref.ReadID, page); err != nil {
+			t.Fatal(err)
+		}
+		e.Pages = append(e.Pages, ref)
+	}
+	if err := insertMissing(ctx, store.evidenceCollection(), id, e); err != nil {
+		t.Fatal(err)
+	}
+	return job, id
+}
+
+func TestDraftWorkerPersistsRuleAndTaxReadiness(t *testing.T) {
+	s, ctx := testStore(t)
+	job, evidenceID := bookingEvidenceFixture(t, s, ctx, "B-01")
+	calls := 0
+	d := DraftService{Store: s, Advise: func(_ context.Context, shop string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		calls++
+		if shop != "shop-a" || bill.Date != "2026-11-26" || bill.TotalSatang != 10700 || *bill.VATSatang != 700 {
+			t.Fatalf("evidence normalization: %+v", bill)
+		}
+		return shopbrain.BookingAdvice{
+			Source: shopbrain.BookingRule, Direction: "purchase", Date: bill.Date,
+			Rules: []shopbrain.BookingRuleRef{{ID: "rule-a", Revision: 3}},
+			VAT:   &shopbrain.VatInfo{VatRate: 7},
+			Lines: []shopbrain.BookingLine{
+				{Code: "500", Side: "D", AmountSatang: 10000},
+				{Code: "140", Side: "D", AmountSatang: 700},
+				{Code: "200", Side: "C", AmountSatang: 10700},
+			},
+		}, nil
+	}}
+	lease, err := s.Claim(ctx, job.Source.ShopID, time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Advance(ctx, lease, evidenceID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorker(s, testProcessor{draft: d.Draft})
+	if ran, err := w.RunOne(ctx, job.Source.ShopID); !ran || err != nil {
+		t.Fatalf("draft stage: %t %v", ran, err)
+	}
+	saved, err := s.Get(ctx, job.Source.ShopID, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := s.GetDraft(ctx, job.Source.ShopID, saved.DraftID)
+	if err != nil || draft.State != DraftReady || draft.DocumentID == "" || draft.Advice.Rules[0].Revision != 3 ||
+		draft.VAT.State != DraftReady || draft.WHT.State != TaxNotApplicable {
+		t.Fatalf("missing draft proof: %+v %v", draft, err)
+	}
+	router := gin.New()
+	Handlers{Store: s, Authorize: func(context.Context, string, string) error { return nil }}.
+		Register(router.Group("/billscan/api/v1/booking"))
+	route := "/jobs/" + job.ID + "/documents/" + draft.DocumentID + "/draft?shopid="
+	result := requestBooking(router, "GET", route+"shop-a", "fixture", "")
+	if result.Code != http.StatusOK || !strings.Contains(result.Body.String(), "rule-a") {
+		t.Fatalf("persisted draft is unavailable via API: %d %s", result.Code, result.Body)
+	}
+	result = requestBooking(router, "GET", route+"shop-b", "fixture", "")
+	if result.Code != http.StatusNotFound {
+		t.Fatalf("different shop could look up a generated draft: %d %s", result.Code, result.Body)
+	}
+	reused, err := d.Draft(ctx, job.Source, evidenceID)
+	if err != nil || reused != draft.ID || calls != 1 {
+		t.Fatalf("draft was not reused: %q %v (%d calls)", reused, err, calls)
+	}
+}
+
+func TestDraftAsksForGroupingWhenEvidenceContainsDifferentBills(t *testing.T) {
+	s, ctx := testStore(t)
+	job, id := bookingEvidenceFixture(t, s, ctx, "B-01", "B-02")
+	d := DraftService{Store: s, Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		t.Fatal("mixed headers reached the accounting decision")
+		return shopbrain.BookingAdvice{}, nil
+	}}
+	draftID, err := d.Draft(ctx, job.Source, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetDraft(ctx, job.Source.ShopID, draftID)
+	if err != nil || got.State != DraftGrouping || got.DocumentID != "" {
+		t.Fatalf("mixed documents should wait for grouping: %+v %v", got, err)
+	}
+}
+
+func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
+	advice := &shopbrain.BookingAdvice{
+		Source: shopbrain.BookingNoHistory, Direction: "purchase",
+		Candidates: []shopbrain.CodeName{{Code: "500", Name: "ค่าใช้จ่าย"}, {Code: "200", Name: "เจ้าหนี้"}},
+	}
+	for _, test := range []struct {
+		code   string
+		amount int64
+		valid  bool
+	}{
+		{"other-shop", 10700, false},
+		{"200", 10701, false},
+		{"200", 10700, true},
+	} {
+		result := *advice
+		valid := applyFallback(&result, []shopbrain.BookingLine{
+			{Code: "500", Side: "D", AmountSatang: 10700},
+			{Code: test.code, Side: "C", AmountSatang: test.amount},
+		}, 10700)
+		if valid != test.valid || len(result.Refs) != 0 || (!test.valid && len(result.Lines) != 0) {
+			t.Fatalf("invalid model output could reach draft: %+v %+v", test, result)
+		}
+		if test.valid && (result.Source != DraftAI || result.Lines[1].Name != "เจ้าหนี้") {
+			t.Fatalf("missing fallback label or authoritative account name: %+v", result)
+		}
+	}
+}
+
+func TestDraftRequestsOriginalJournalForDocumentsThatAdjustAnEarlierEntry(t *testing.T) {
+	for _, kind := range []string{"ใบลดหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย", "หลักฐานการโอนเงิน"} {
+		d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+			t.Fatalf("%s unexpectedly requested an independent journal", kind)
+			return shopbrain.BookingAdvice{}, nil
+		}}
+		var draft Draft
+		err := d.decide(context.Background(), &draft, shopbrain.BookingBill{DocumentType: kind, TotalSatang: 10000}, billRead{})
+		if err != nil || draft.State != DraftInformation || draft.Reason != "original_journal_required" {
+			t.Fatalf("expected a link request for %s: %+v %v", kind, draft, err)
+		}
+	}
+}
+
+func TestDraftAsksWhichTotalToBookWhenObservedAmountsDisagree(t *testing.T) {
+	d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		t.Fatal("amount mismatch reached the booking decision")
+		return shopbrain.BookingAdvice{}, nil
+	}}
+	base, vat := int64(10000), int64(700)
+	var draft Draft
+	err := d.decide(context.Background(), &draft, shopbrain.BookingBill{SubtotalSatang: &base, VATSatang: &vat, TotalSatang: 10400}, billRead{})
+	if err != nil || draft.State != DraftInformation || draft.Reason != "observed_total_needs_review" {
+		t.Fatalf("expected evidence discrepancy: %+v %v", draft, err)
+	}
+}
+
+func TestDraftRequiresCurrencyConversionContextForForeignBills(t *testing.T) {
+	d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		t.Fatal("foreign amount was used directly as a baht total")
+		return shopbrain.BookingAdvice{}, nil
+	}}
+	var draft Draft
+	err := d.decide(context.Background(), &draft, shopbrain.BookingBill{Currency: "USD", TotalSatang: 10700}, billRead{})
+	if err != nil || draft.State != DraftInformation || draft.Reason != "currency_conversion_required" {
+		t.Fatalf("expected currency input to be requested: %+v, %v", draft, err)
+	}
+}
+
+func TestSubmitPDFReachesReviewableStoreRuleDraft(t *testing.T) {
+	store, ctx := testStore(t)
+	source := Source{ShopID: "shop-a", GroupID: "images", Version: fixtureVersion}
+	router := gin.New()
+	Handlers{
+		Store: store, Authorize: func(context.Context, string, string) error { return nil },
+		Resolve: func(context.Context, string, []string) (map[string]Source, error) {
+			return map[string]Source{source.GroupID: source}, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
+	body := `{"shopid":"shop-a","submission_id":"pdf-1","groups":[{"group_id":"images"}]}`
+	response := requestBooking(router, "POST", "/jobs", "fixture", body)
+	var batch Batch
+	if err := json.Unmarshal(response.Body.Bytes(), &batch); response.Code != http.StatusAccepted ||
+		err != nil || len(batch.Outcomes) != 1 || batch.Outcomes[0].JobID == "" {
+		t.Fatalf("submit: %d %s", response.Code, response.Body)
+	}
+
+	reader := &EvidenceReader{
+		Store: store, Model: "fixture",
+		Manifest: func(_ context.Context, _ Source) (Manifest, error) {
+			return Manifest{Source: source, Pages: []BlobPage{{ID: "bill"}}}, nil
+		},
+		Fetch: func(context.Context, string, BlobPage) (Media, error) {
+			return Media{Type: "application/pdf", Data: testPDF()}, nil
+		},
+		Extract: func(context.Context, Media) (ExtractedPage, error) {
+			page := fixtureExtractedPage()
+			for field, text := range map[string]string{
+				"document_date": "24 พ.ย. 2569", "seller_tax_id": "0105500000001",
+				"buyer_name": "ร้านตัวอย่าง", "subtotal": "100", "vat": "7", "currency": "THB",
+			} {
+				page.Fields[field] = Observed{State: ObservationFound, Text: text}
+			}
+			return page, nil
+		},
+	}
+	brain := shopbrain.Build(shopbrain.MasterData{
+		Shop: shopbrain.ShopInfo{ShopID: "shop-a", Name: "ร้านตัวอย่าง"},
+		Accounts: []shopbrain.Account{
+			{Code: "500", Name: "ค่าใช้จ่าย"}, {Code: "140", Name: "ภาษีซื้อ"}, {Code: "200", Name: "เจ้าหนี้"},
+		},
+	}, nil, nil, 0, shopbrain.DefaultOptions(time.Now()))
+	rule := shopbrain.KnowledgeItem{ID: "dated-rule", Kind: "rule", Active: true, Revision: 2, Data: shopbrain.KnowledgeData{
+		PartyTaxID: "0105500000001", BillType: "purchase", EffectiveDate: "2026-11-23",
+		VAT: &shopbrain.VatInfo{VatRate: 7},
+		Lines: []shopbrain.KnowledgeLine{
+			{AccountCode: "500", Side: "D"}, {AccountCode: "140", Side: "D", Basis: "vat"}, {AccountCode: "200", Side: "C"},
+		},
+	}}
+	drafter := DraftService{
+		Store: store,
+		Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+			return brain.AdviseBooking(bill, []shopbrain.KnowledgeItem{rule}), nil
+		},
+		Fallback: func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+			t.Fatal("an exact store rule should not ask Gemini for accounting lines")
+			return nil, nil
+		},
+	}
+	dispatch := stageDispatcher{worker: NewWorker(store, testProcessor{read: reader.Read, draft: drafter.Draft})}
+	for range 2 {
+		if ok, err := dispatch.run(ctx); !ok || err != nil {
+			t.Fatalf("dispatch: %t %v", ok, err)
+		}
+	}
+	response = requestBooking(router, "GET", "/jobs/"+batch.Outcomes[0].JobID+"/draft?shopid=shop-a", "fixture", "")
+	var draft Draft
+	if err := json.Unmarshal(response.Body.Bytes(), &draft); response.Code != http.StatusOK || err != nil ||
+		draft.State != DraftReady || draft.Advice.Source != shopbrain.BookingRule || draft.Advice.Date != "2026-11-24" ||
+		len(draft.Advice.Rules) != 1 || draft.Advice.Rules[0].ID != rule.ID || draft.VAT.State != DraftReady {
+		t.Fatalf("readable draft not available: %d %s", response.Code, response.Body)
+	}
+}

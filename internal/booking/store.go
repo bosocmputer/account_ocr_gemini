@@ -83,6 +83,8 @@ func dueJobs(now time.Time, stage Stage) bson.M {
 	}}
 	if stage != "" {
 		filter["stage"] = stage
+	} else {
+		filter["stage"] = bson.M{"$in": []Stage{StageEvidence, StageDraft}}
 	}
 	return filter
 }

@@ -16,7 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const evidenceSchemaVersion = "1"
+const evidenceSchemaVersion = "2"
 
 const (
 	ObservationFound    = "found"
@@ -31,7 +31,7 @@ var (
 		"document_type", "document_number", "document_date",
 		"seller_name", "seller_tax_id", "seller_branch",
 		"buyer_name", "buyer_tax_id", "buyer_branch",
-		"currency", "subtotal", "vat", "withholding", "total", "payment", "items",
+		"currency", "subtotal", "vat", "withholding", "withholding_base", "total", "payment", "items",
 	}
 )
 

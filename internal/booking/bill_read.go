@@ -1,0 +1,169 @@
+package booking
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+)
+
+type billRead struct {
+	mixed, unreadable, amountConflict bool
+	whtBase                           *int64
+}
+
+func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
+	values := map[string]string{}
+	amounts := map[string]*int64{}
+	parts := []string{}
+	facts := billRead{unreadable: len(evidence.Pages) == 0}
+	for _, ref := range evidence.Pages {
+		if ref.ReadID == "" {
+			facts.unreadable = true
+			continue
+		}
+		page, err := s.GetPage(ctx, evidence.Source.ShopID, ref.ReadID)
+		if err != nil {
+			return shopbrain.BookingBill{}, billRead{}, err
+		}
+		for _, name := range []string{
+			"document_number", "document_date", "document_type", "seller_name", "seller_tax_id",
+			"buyer_name", "buyer_tax_id", "currency", "payment",
+		} {
+			field := page.Fields[name]
+			if field.State != ObservationFound {
+				continue
+			}
+			value := strings.TrimSpace(field.Text)
+			if old := values[name]; old == "" {
+				values[name] = value
+			} else if !strings.EqualFold(old, value) && (name == "document_number" || name == "seller_tax_id" || name == "buyer_tax_id") {
+				facts.mixed = true
+			} else if name == "document_date" && billDate(old) != billDate(value) {
+				facts.mixed = true
+			}
+		}
+		for _, name := range []string{"total", "vat", "withholding", "subtotal", "withholding_base"} {
+			field := page.Fields[name]
+			if field.State != ObservationFound {
+				continue
+			}
+			if n, ok := parseSatang(field.Text); ok {
+				if old := amounts[name]; old != nil && *old != n {
+					facts.amountConflict = true
+				} else {
+					amounts[name] = &n
+				}
+			}
+		}
+		if items := page.Fields["items"]; items.State == ObservationFound {
+			parts = append(parts, items.Text)
+		}
+	}
+	bill := shopbrain.BookingBill{
+		GroupID: evidence.Source.GroupID, Date: billDate(values["document_date"]), DocumentType: values["document_type"],
+		Number: values["document_number"], Description: strings.Join(parts, "\n"), Payment: values["payment"],
+		SellerName: values["seller_name"], SellerTaxID: thaiDigits(values["seller_tax_id"]),
+		BuyerName: values["buyer_name"], BuyerTaxID: thaiDigits(values["buyer_tax_id"]),
+		Currency: values["currency"], VATSatang: amounts["vat"], WHTSatang: amounts["withholding"], SubtotalSatang: amounts["subtotal"],
+	}
+	bill.Description = limitFact(bill.Description, 4000)
+	if amount := amounts["total"]; amount != nil {
+		bill.TotalSatang = *amount
+	}
+	facts.whtBase = amounts["withholding_base"]
+	return bill, facts, nil
+}
+
+func thaiDigits(value string) string {
+	return strings.Map(func(c rune) rune {
+		if c >= '๐' && c <= '๙' {
+			return '0' + c - '๐'
+		}
+		return c
+	}, value)
+}
+
+func limitFact(value string, maxChars int) string {
+	for i := range value {
+		if maxChars == 0 {
+			return value[:i]
+		}
+		maxChars--
+	}
+	return value
+}
+
+var printedMoney = regexp.MustCompile(`^(-?)([0-9]+|[0-9]{1,3}(,[0-9]{3})+)(\.([0-9]{1,2}))?$`)
+
+func parseSatang(value string) (int64, bool) {
+	value = strings.TrimSpace(thaiDigits(value))
+	value = strings.TrimSpace(strings.TrimPrefix(value, "฿"))
+	value = strings.TrimSpace(strings.TrimSuffix(value, "บาท"))
+	parts := printedMoney.FindStringSubmatch(value)
+	if parts == nil {
+		return 0, false
+	}
+	baht, err := strconv.ParseInt(strings.ReplaceAll(parts[2], ",", ""), 10, 64)
+	if err != nil || baht > 99_999_999_999 {
+		return 0, false
+	}
+	fraction := parts[5]
+	if len(fraction) == 1 {
+		fraction += "0"
+	}
+	cents, _ := strconv.ParseInt(fraction, 10, 64)
+	result := baht*100 + cents
+	if parts[1] == "-" {
+		result = -result
+	}
+	return result, true
+}
+
+var thaiMonthName = []string{"มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"}
+var thaiMonthShort = []string{"มค", "กพ", "มีค", "เมย", "พค", "มิย", "กค", "สค", "กย", "ตค", "พย", "ธค"}
+
+func billDate(raw string) string {
+	raw = strings.TrimSpace(thaiDigits(raw))
+	numbers := strings.FieldsFunc(raw, func(c rune) bool { return c == '-' || c == '/' || c == '.' })
+	var dd, mm, yyyy string
+	switch {
+	case len(numbers) == 3 && len(numbers[0]) == 4:
+		yyyy, mm, dd = numbers[0], numbers[1], numbers[2]
+	case len(numbers) == 3 && len(numbers[2]) == 4:
+		dd, mm, yyyy = numbers[0], numbers[1], numbers[2]
+	default:
+		text := strings.Fields(raw)
+		if len(text) != 3 || len(text[2]) != 4 {
+			return ""
+		}
+		dd, yyyy = text[0], text[2]
+		for i, name := range thaiMonthName {
+			if text[1] == name || strings.ReplaceAll(text[1], ".", "") == thaiMonthShort[i] {
+				mm = strconv.Itoa(i + 1)
+				break
+			}
+		}
+	}
+	year, yerr := strconv.Atoi(yyyy)
+	month, merr := strconv.Atoi(mm)
+	day, derr := strconv.Atoi(dd)
+	if yerr != nil || merr != nil || derr != nil {
+		return ""
+	}
+	if year >= 2400 {
+		year -= 543
+	}
+	if year < 1900 || year > 2199 {
+		return ""
+	}
+	date, err := time.Parse("2006-01-02", fmt.Sprintf("%04d-%02d-%02d", year, month, day))
+	if err != nil {
+		return ""
+	}
+	return date.Format("2006-01-02")
+}

@@ -126,7 +126,7 @@ func TestEvidenceDispatchRotatesShopsAndLeavesDraftStagesReady(t *testing.T) {
 			return "", nil
 		},
 	})
-	dispatch := evidenceDispatcher{worker: worker}
+	dispatch := stageDispatcher{worker: worker, stage: StageEvidence}
 	for i := 0; i < 3; i++ {
 		if ran, err := dispatch.run(ctx); !ran || err != nil {
 			t.Fatalf("dispatch %d: %t %v", i, ran, err)
@@ -143,5 +143,35 @@ func TestEvidenceDispatchRotatesShopsAndLeavesDraftStagesReady(t *testing.T) {
 		if err != nil || saved.Stage != StageDraft || saved.Status != StatusQueued {
 			t.Fatalf("completed OCR did not leave a ready draft stage: %+v %v", saved, err)
 		}
+	}
+}
+
+func TestBookingDispatchProcessesTheDraftAfterEvidence(t *testing.T) {
+	s, ctx := testStore(t)
+	job := submitFixture(t, ctx, s, "shop-a", time.Now())
+	var stages []Stage
+	worker := NewWorker(s, testProcessor{
+		read: func(context.Context, Source) (string, error) {
+			stages = append(stages, StageEvidence)
+			return "evidence-1", nil
+		},
+		draft: func(_ context.Context, _ Source, evidenceID string) (string, error) {
+			if evidenceID != "evidence-1" {
+				t.Fatalf("unexpected downstream evidence %q", evidenceID)
+			}
+			stages = append(stages, StageDraft)
+			return "draft-1", nil
+		},
+	})
+	dispatch := stageDispatcher{worker: worker}
+	for range 2 {
+		if ran, err := dispatch.run(ctx); !ran || err != nil {
+			t.Fatalf("dispatch: %t %v", ran, err)
+		}
+	}
+	saved, err := s.Get(ctx, job.Source.ShopID, job.ID)
+	if err != nil || len(stages) != 2 || stages[0] != StageEvidence || stages[1] != StageDraft ||
+		saved.Status != StatusCompleted || saved.DraftID != "draft-1" {
+		t.Fatalf("job did not finish after evidence and draft: %+v %v, stages %v", saved, err, stages)
 	}
 }

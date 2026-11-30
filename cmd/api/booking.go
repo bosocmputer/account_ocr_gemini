@@ -17,24 +17,22 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-type ocrProcessor struct {
+type bookingProcessor struct {
 	*booking.EvidenceReader
+	*booking.DraftService
 }
 
-func (ocrProcessor) Draft(context.Context, booking.Source, string) (string, error) {
-	return "", &booking.ProcessingError{Code: "draft_worker_required", Retryable: true}
-}
-
-// registerBookingOCR enables the OCR-only pilot on explicit configuration.
+// registerBooking enables the booking pilot on explicit configuration.
 // It authorizes through the existing shop-owner contract.
-func registerBookingOCR(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier) func() {
+func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier, brain *shopbrain.Service, knowledge shopbrain.KnowledgeStore) func() {
 	noop := func() {}
 	if os.Getenv("BOOKING_ENABLED") != "true" {
 		return noop
 	}
 	host := strings.TrimSpace(os.Getenv("BOOKING_BLOB_HOST"))
-	if host == "" || configs.BRAIN_MONGO_URI == "" || configs.MAIN_API_URL == "" || configs.GEMINI_API_KEY == "" || configs.OCR_MODEL_NAME == "" {
-		slog.Warn("booking_ocr_configuration_missing")
+	if host == "" || configs.BRAIN_MONGO_URI == "" || configs.MAIN_API_URL == "" || configs.GEMINI_API_KEY == "" ||
+		configs.OCR_MODEL_NAME == "" || knowledge == nil {
+		slog.Warn("booking_configuration_missing")
 		return noop
 	}
 
@@ -71,6 +69,20 @@ func registerBookingOCR(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifi
 	reader := &booking.EvidenceReader{
 		Store: store, Model: configs.OCR_MODEL_NAME, Manifest: catalog.Get, Fetch: fetcher.Fetch, Extract: ocr.Extract,
 	}
+	drafts := &booking.DraftService{
+		Store: store, Fallback: ocr.ProposeBooking,
+		Advise: func(ctx context.Context, shopID string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+			b, err := brain.Brain(ctx, shopID, false)
+			if err != nil {
+				return shopbrain.BookingAdvice{}, err
+			}
+			items, err := knowledge.ListKnowledge(ctx, shopID)
+			if err != nil {
+				return shopbrain.BookingAdvice{}, err
+			}
+			return b.AdviseBooking(bill, items), nil
+		},
+	}
 	booking.Handlers{
 		Store: store, Resolve: catalog.Resolve,
 		Authorize: func(ctx context.Context, token, shopID string) error {
@@ -85,11 +97,11 @@ func registerBookingOCR(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifi
 			}
 		},
 	}.Register(router.Group("/api/v1/booking"))
-	worker := booking.NewWorker(store, ocrProcessor{EvidenceReader: reader})
+	worker := booking.NewWorker(store, bookingProcessor{EvidenceReader: reader, DraftService: drafts})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		worker.RunEvidence(ctx)
+		worker.Run(ctx)
 	}()
 	return func() {
 		stop()

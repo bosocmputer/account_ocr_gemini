@@ -32,6 +32,8 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.POST("/jobs", h.submit)
 	routes.GET("/jobs/:id", h.job)
 	routes.GET("/jobs/:id/evidence", h.evidence)
+	routes.GET("/jobs/:id/draft", h.draft)
+	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
 	routes.GET("/batches/:id", h.batch)
 }
 
@@ -130,6 +132,35 @@ func (h Handlers) job(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, job)
+}
+
+func (h Handlers) draft(c *gin.Context) {
+	shopID := c.Query("shopid")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if job.DraftID == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "draft_pending"})
+		return
+	}
+	draft, err := h.Store.GetDraft(ctx, shopID, job.DraftID)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	documentID := c.Param("document_id")
+	if draft.Source != job.Source || draft.EvidenceID != job.EvidenceID ||
+		(documentID != "" && documentID != draft.DocumentID) {
+		writeError(c, ErrNotFound)
+		return
+	}
+	c.JSON(http.StatusOK, draft)
 }
 
 type pageEvidenceView struct {

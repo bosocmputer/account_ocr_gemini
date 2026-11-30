@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/google/generative-ai-go/genai"
 	"google.golang.org/api/option"
 )
@@ -70,5 +71,37 @@ func TestGeminiOCRUsesStructuredFactsAndReportsProviderLimits(t *testing.T) {
 	var failure *ProcessingError
 	if !errors.As(err, &failure) || failure.Code != "provider_rate_limited" || !failure.Retryable {
 		t.Fatalf("429 was not reported as retryable: %v", err)
+	}
+}
+
+func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		for _, expected := range []string{"account_code", "amount_satang", "เครื่องใช้", "500", "200"} {
+			if !strings.Contains(string(body), expected) {
+				t.Errorf("missing %q in the proposal request", expected)
+			}
+		}
+		if strings.Contains(string(body), "secret-tax-id") || strings.Contains(string(body), "journal_id") {
+			t.Error("model request contained an unnecessary identifier")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		lines := `{"lines":[{"account_code":"500","side":"D","amount_satang":10700},{"account_code":"200","side":"C","amount_satang":10700}]}`
+		_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{
+			"content": map[string]any{"parts": []any{map[string]any{"text": lines}}}, "finishReason": "STOP",
+		}}})
+	}))
+	defer server.Close()
+	client, err := genai.NewClient(context.Background(), option.WithEndpoint(server.URL), option.WithAPIKey("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	gemini := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil }}
+	bill := shopbrain.BookingBill{Number: "secret-tax-id", SellerTaxID: "secret-tax-id", Description: "เครื่องใช้", TotalSatang: 10700}
+	advice := shopbrain.BookingAdvice{Direction: "purchase", Candidates: []shopbrain.CodeName{{Code: "500", Name: "อุปกรณ์"}, {Code: "200", Name: "เจ้าหนี้"}}}
+	proposed, err := gemini.ProposeBooking(context.Background(), bill, advice)
+	if err != nil || !applyFallback(&advice, proposed, bill.TotalSatang) || len(advice.Lines) != 2 {
+		t.Fatalf("fallback did not produce a valid draft: %+v %v", proposed, err)
 	}
 }

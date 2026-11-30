@@ -148,12 +148,12 @@ func main() {
 	// See internal/shopbrain.
 	ownerVerifier := shopbrain.NewOwnerVerifier(configs.MAIN_API_URL)
 	brainHandlers := &shopbrain.Handlers{Svc: shopbrain.NewService(ownerVerifier), DraftModel: shopbrain.GeminiKnowledgeDraft}
-	closeBooking := registerBookingOCR(billscan, ownerVerifier)
-	defer closeBooking()
 	if configs.BRAIN_MONGO_URI != "" {
 		store := shopbrain.NewMongoFeedback(configs.BRAIN_MONGO_URI, configs.BRAIN_MONGO_DB)
 		brainHandlers.Store, brainHandlers.Tokens, brainHandlers.Knowledge = store, store, store
 	}
+	closeBooking := registerBooking(billscan, ownerVerifier, brainHandlers.Svc, brainHandlers.Knowledge)
+	defer closeBooking()
 	billscan.GET("/api/v1/shop-brain", brainHandlers.GetShopBrain)
 	billscan.GET("/api/v1/shop-brain/export", brainHandlers.ExportShopBrain)
 	billscan.GET("/api/v1/shop-brain/quiz", brainHandlers.GetQuiz)
