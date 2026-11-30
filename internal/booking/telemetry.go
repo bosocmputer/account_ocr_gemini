@@ -3,6 +3,10 @@ package booking
 import (
 	"context"
 	"log/slog"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func bookingJobAttributes(job Job) []slog.Attr {
@@ -17,6 +21,17 @@ func bookingJobAttributes(job Job) []slog.Attr {
 }
 
 func (s *Store) logJobEvent(ctx context.Context, job Job, event Event, extra ...slog.Attr) {
+	span := trace.SpanFromContext(ctx)
+	if span.IsRecording() {
+		span.AddEvent("booking.job_event", trace.WithTimestamp(event.At), trace.WithAttributes(
+			attribute.String("booking.job_id", job.ID), attribute.String("booking.stage", string(event.Stage)),
+			attribute.String("booking.status", string(event.Status)), attribute.String("booking.reason", event.Reason),
+			attribute.Int64("booking.sequence", event.Sequence),
+		))
+		if event.Status == StatusNeedsAction || event.Status == StatusRetryWait || event.Reason == "ledger_mismatch" {
+			span.SetStatus(codes.Error, event.Reason)
+		}
+	}
 	if s.Logger == nil {
 		return
 	}
@@ -36,6 +51,7 @@ func (s *Store) logJobEvent(ctx context.Context, job Job, event Event, extra ...
 	if event.DraftVersion > 0 {
 		fields = append(fields, slog.Int64("draft_version", event.DraftVersion))
 	}
+	fields = appendTraceLogFields(fields, ctx, job)
 	level := slog.LevelInfo
 	if event.Status == StatusNeedsAction || event.Status == StatusRetryWait || event.Reason == "ledger_mismatch" {
 		level = slog.LevelWarn
@@ -56,12 +72,14 @@ func (s *Store) logIntake(ctx context.Context, origin JobOrigin, outcome Outcome
 		level = slog.LevelWarn
 		fields = append(fields, slog.String("reason", outcome.ErrorCode))
 	}
+	fields = appendTraceLogFields(fields, ctx, Job{})
 	s.Logger.LogAttrs(ctx, level, "booking_intake", fields...)
 }
 
 type workerJobKey struct{}
 
 func (s *Store) logPageUsage(ctx context.Context, reused bool, read ExtractedPage) {
+	s.Instrumentation.pageObserved(ctx, reused)
 	if s.Logger == nil {
 		return
 	}
@@ -77,5 +95,17 @@ func (s *Store) logPageUsage(ctx context.Context, reused bool, read ExtractedPag
 		slog.Int("output_tokens", int(read.OutputTokens)),
 		slog.Int("total_tokens", int(read.TotalTokens)),
 	)
+	fields = appendTraceLogFields(fields, ctx, job)
 	s.Logger.LogAttrs(ctx, slog.LevelInfo, "booking_ocr_page", fields...)
+}
+
+func appendTraceLogFields(fields []slog.Attr, ctx context.Context, job Job) []slog.Attr {
+	span := trace.SpanContextFromContext(ctx)
+	if span.IsValid() {
+		return append(fields, slog.String("trace_id", span.TraceID().String()), slog.String("span_id", span.SpanID().String()))
+	}
+	if parent := trace.SpanContextFromContext(jobTraceContext(ctx, job)); parent.IsValid() {
+		return append(fields, slog.String("trace_id", parent.TraceID().String()))
+	}
+	return fields
 }

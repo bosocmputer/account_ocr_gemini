@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // fakeMainAPI serves /list-shop like the main API: two pages of shops for "good-token".
@@ -71,6 +72,38 @@ func TestOwnerVerifier(t *testing.T) {
 	}
 	if err := NewOwnerVerifier("").Verify(ctx, "good-token", "OWNED"); !errors.Is(err, ErrNotConfigured) {
 		t.Errorf("empty MAIN_API_URL must refuse, got %v", err)
+	}
+}
+
+func TestOwnerVerifierPropagatesTraceParent(t *testing.T) {
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("traceparent"); got != parent {
+			t.Errorf("%s traceparent = %q, want %q", r.URL.Path, got, parent)
+		}
+		if r.Header.Get("tracestate") != "" || r.Header.Get("baggage") != "" {
+			t.Errorf("%s received additional trace context headers", r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/list-shop":
+			fmt.Fprint(w, `{"success":true,"data":[{"shopid":"OWNED","role":2}],"pagination":{"totalPage":1}}`)
+		case "/profile":
+			fmt.Fprint(w, `{"success":true,"data":{"username":"reviewer"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	ctx := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{
+		"traceparent": parent,
+		"tracestate":  "example=local",
+	})
+	v := NewOwnerVerifier(srv.URL)
+	if err := v.Verify(ctx, "good-token", "OWNED"); err != nil {
+		t.Fatal(err)
+	}
+	if user, err := v.AuditUsername(ctx, "good-token"); user != "reviewer" || err != nil {
+		t.Fatalf("AuditUsername() = %q, %v", user, err)
 	}
 }
 

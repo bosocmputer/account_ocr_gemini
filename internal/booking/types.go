@@ -85,8 +85,9 @@ type Job struct {
 }
 
 type JobOrigin struct {
-	BatchID   string `bson:"batch_id"`
-	RequestID string `bson:"request_id"`
+	BatchID     string `bson:"batch_id"`
+	RequestID   string `bson:"request_id"`
+	TraceParent string `bson:"traceparent,omitempty"`
 }
 
 // Lease carries the attempt that may advance this job. Each successful

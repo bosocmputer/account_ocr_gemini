@@ -36,6 +36,9 @@ type Handlers struct {
 }
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
+	if h.Store.Instrumentation != nil {
+		routes.Use(h.Store.Instrumentation.traceHTTP)
+	}
 	routes.POST("/jobs", h.submit)
 	routes.GET("/jobs", h.currentJob)
 	routes.POST("/jobs/status", h.sourceStatus)
@@ -109,7 +112,7 @@ func readBookingRequest(c *gin.Context, target any) bool {
 }
 
 func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[string]Outcome, retry bool) error {
-	origin := JobOrigin{BatchID: batch.ID, RequestID: uuid.NewString()}
+	origin := JobOrigin{BatchID: batch.ID, RequestID: uuid.NewString(), TraceParent: traceParent(ctx)}
 	pending := make([]string, 0, len(batch.Groups))
 	for _, group := range batch.Groups {
 		if outcome, ok := known[group.GroupID]; !ok || (retry && outcome.ErrorCode == "source_not_ready") {

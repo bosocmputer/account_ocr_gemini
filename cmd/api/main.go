@@ -72,7 +72,7 @@ func main() {
 		// the preflight allow-list, browsers silently block the polling
 		// request before it's ever sent (curl doesn't enforce CORS at all,
 		// so this gap only shows up as a browser-side "network error").
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Job-Token, Mcp-Protocol-Version, Mcp-Session-Id")
+		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Job-Token, Mcp-Protocol-Version, Mcp-Session-Id, traceparent")
 		c.Writer.Header().Set("Access-Control-Max-Age", "86400")
 
 		if c.Request.Method == "OPTIONS" {

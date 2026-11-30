@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math/rand/v2"
 	"time"
+
+	"go.opentelemetry.io/otel/codes"
 )
 
 const (
@@ -45,13 +47,23 @@ func (w *Worker) RunOne(ctx context.Context, shopID string) (bool, error) {
 	return w.runStage(ctx, shopID, "")
 }
 
-func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage) (bool, error) {
+func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage) (ran bool, runErr error) {
 	lease, err := w.store.claim(ctx, shopID, stage, w.now(), stageLease)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if i := w.store.Instrumentation; i != nil {
+		workTrace, span := i.workerSpan(ctx, lease.Job)
+		ctx = workTrace
+		defer func() {
+			if runErr != nil && ctx.Err() == nil {
+				span.SetStatus(codes.Error, "booking worker checkpoint failed")
+			}
+			span.End()
+		}()
 	}
 	if lease.Job.StageAttempt > maxStageAttempts {
 		return true, w.store.park(ctx, lease, "attempt_limit", w.now())

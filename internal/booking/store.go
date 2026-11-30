@@ -14,9 +14,10 @@ import (
 )
 
 type Store struct {
-	jobs    *mongo.Collection
-	batches *mongo.Collection
-	Logger  *slog.Logger
+	jobs            *mongo.Collection
+	batches         *mongo.Collection
+	Logger          *slog.Logger
+	Instrumentation *Instrumentation
 }
 
 func NewStore(db *mongo.Database) *Store {
@@ -150,7 +151,9 @@ func (s *Store) claim(ctx context.Context, shopID string, stage Stage, now time.
 		if err == nil {
 			var extra []slog.Attr
 			if job.NextAttemptAt != nil {
-				extra = append(extra, slog.Int64("queue_ms", max(0, now.Sub(*job.NextAttemptAt).Milliseconds())))
+				wait := max(0, now.Sub(*job.NextAttemptAt))
+				extra = append(extra, slog.Int64("queue_ms", wait.Milliseconds()))
+				s.Instrumentation.queueWait(jobTraceContext(ctx, claimed), job.Stage, wait)
 			}
 			s.logJobEvent(ctx, claimed, event, extra...)
 		}
@@ -235,6 +238,7 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 			extra = append(extra, slog.Int64("time_to_draft_ms", max(0, now.Sub(job.CreatedAt).Milliseconds())))
 		}
 		s.logJobEvent(ctx, job, event, extra...)
+		s.Instrumentation.stageFinished(ctx, job, event)
 	}
 	return err
 }

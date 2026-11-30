@@ -65,6 +65,14 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		slog.Warn("booking_ocr_provider_unavailable")
 		return noop
 	}
+	providers, telemetryErr := newBookingTelemetryProviders(setup)
+	if telemetryErr == nil && providers != nil {
+		store.Instrumentation, telemetryErr = booking.NewInstrumentation(providers.tracer, providers.meter)
+		ocr.Instrumentation = store.Instrumentation
+	}
+	if telemetryErr != nil {
+		slog.Warn("booking_telemetry_unavailable")
+	}
 	catalog := booking.NewCatalog(storage.GetMongoDB().Collection(configs.DOCUMENT_IMAGE_GROUP_COLLECTION), host)
 	fetcher := booking.NewBlobFetcher(catalog)
 	reader := &booking.EvidenceReader{
@@ -117,6 +125,13 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		stop()
 		<-done
 		_ = ocr.Close()
+		if providers != nil {
+			shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if err := providers.shutdown(shutdown); err != nil {
+				slog.Warn("booking_telemetry_shutdown_incomplete")
+			}
+		}
 		disconnect()
 	}
 }

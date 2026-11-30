@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // RoleOwner is the shop role the main API returns for the shop's owner
@@ -96,6 +98,7 @@ func (v *OwnerVerifier) ask(ctx context.Context, token, shopID string) error {
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
+		propagateTraceParent(req)
 		resp, err := v.Client.Do(req)
 		if err != nil {
 			return fmt.Errorf("main API unreachable: %w", redactURL(err))
@@ -168,6 +171,7 @@ func (v *OwnerVerifier) AuditUsername(ctx context.Context, token string) (string
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	propagateTraceParent(req)
 	resp, err := v.Client.Do(req)
 	if err != nil {
 		return "", unavailable
@@ -193,4 +197,12 @@ func (v *OwnerVerifier) AuditUsername(ctx context.Context, token string) (string
 	v.usernames[key] = cachedUsername{name: name, at: time.Now()}
 	v.mu.Unlock()
 	return name, nil
+}
+
+func propagateTraceParent(req *http.Request) {
+	h := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(req.Context(), h)
+	if parent := h.Get("traceparent"); parent != "" {
+		req.Header.Set("traceparent", parent)
+	}
 }

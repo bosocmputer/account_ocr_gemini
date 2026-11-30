@@ -12,6 +12,9 @@ import (
 	"github.com/bosocmputer/account_ocr_gemini/internal/ratelimit"
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/google/generative-ai-go/genai"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
@@ -23,9 +26,10 @@ Use missing when absent, or unclear when you cannot read it confidently, with em
 For items copy the item descriptions and visible amounts in reading order. Never return accounting recommendations, journal lines, account codes or unrequested fields.`
 
 type GeminiOCR struct {
-	client *genai.Client
-	model  string
-	wait   func(context.Context) error
+	client          *genai.Client
+	model           string
+	wait            func(context.Context) error
+	Instrumentation *Instrumentation
 }
 
 func NewGeminiOCR(ctx context.Context, key, model string) (*GeminiOCR, error) {
@@ -44,7 +48,7 @@ func (ocr *GeminiOCR) Close() error {
 }
 
 func (ocr *GeminiOCR) Extract(ctx context.Context, page Media) (ExtractedPage, error) {
-	raw, usage, err := ocr.requestJSON(ctx, ocrInstructions, pageSchema(), 4096, genai.Blob{MIMEType: page.Type, Data: page.Data})
+	raw, usage, err := ocr.requestJSON(ctx, "read_document", ocrInstructions, pageSchema(), 4096, genai.Blob{MIMEType: page.Type, Data: page.Data})
 	if err != nil {
 		return ExtractedPage{}, err
 	}
@@ -82,7 +86,7 @@ func (ocr *GeminiOCR) ProposeBooking(ctx context.Context, bill shopbrain.Booking
 	if err != nil {
 		return nil, &ProcessingError{Code: "proposal_input_invalid"}
 	}
-	raw, _, err := ocr.requestJSON(ctx, bookingInstructions, bookingProposalSchema(), 2048, genai.Text(payload))
+	raw, _, err := ocr.requestJSON(ctx, "propose_booking", bookingInstructions, bookingProposalSchema(), 2048, genai.Text(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +124,7 @@ func bookingProposalSchema() *genai.Schema {
 	}
 }
 
-func (ocr *GeminiOCR) requestJSON(ctx context.Context, instructions string, schema *genai.Schema, maxTokens int32, input genai.Part) (string, *genai.UsageMetadata, error) {
+func (ocr *GeminiOCR) requestJSON(ctx context.Context, operation, instructions string, schema *genai.Schema, maxTokens int32, input genai.Part) (string, *genai.UsageMetadata, error) {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	if err := ocr.wait(ctx); err != nil {
@@ -132,8 +136,21 @@ func (ocr *GeminiOCR) requestJSON(ctx context.Context, instructions string, sche
 	model.ResponseSchema = schema
 	model.SetTemperature(0)
 	model.SetMaxOutputTokens(maxTokens)
+	var span trace.Span
+	if i := ocr.Instrumentation; i != nil {
+		ctx, span = i.tracer.Start(ctx, "gemini."+operation, trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(attribute.String("gen_ai.operation.name", operation), attribute.String("gen_ai.provider.name", "google")))
+		defer span.End()
+	}
 	res, err := model.GenerateContent(ctx, input)
+	if res != nil && res.UsageMetadata != nil {
+		usage := res.UsageMetadata
+		ocr.Instrumentation.providerUsage(ctx, operation, usage.PromptTokenCount, usage.CandidatesTokenCount, usage.TotalTokenCount)
+	}
 	if err != nil {
+		if span != nil {
+			span.SetStatus(codes.Error, "Gemini request failed")
+		}
 		return "", nil, geminiReadError(err)
 	}
 	if res == nil || len(res.Candidates) != 1 || res.Candidates[0] == nil || res.Candidates[0].Content == nil ||

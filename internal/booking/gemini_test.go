@@ -12,6 +12,10 @@ import (
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/google/generative-ai-go/genai"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/api/option"
 )
 
@@ -87,9 +91,12 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 		}
 		w.Header().Set("Content-Type", "application/json")
 		lines := `{"lines":[{"account_code":"500","side":"D","amount_satang":10700},{"account_code":"200","side":"C","amount_satang":10700}]}`
-		_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{
-			"content": map[string]any{"parts": []any{map[string]any{"text": lines}}}, "finishReason": "STOP",
-		}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"parts": []any{map[string]any{"text": lines}}}, "finishReason": "STOP",
+			}},
+			"usageMetadata": map[string]int{"promptTokenCount": 100, "candidatesTokenCount": 40, "totalTokenCount": 152},
+		})
 	}))
 	defer server.Close()
 	client, err := genai.NewClient(context.Background(), option.WithEndpoint(server.URL), option.WithAPIKey("fixture"))
@@ -97,11 +104,38 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 		t.Fatal(err)
 	}
 	defer client.Close()
-	gemini := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil }}
+	ctx := context.Background()
+	reader := sdkmetric.NewManualReader()
+	metrics := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer metrics.Shutdown(ctx)
+	i, err := NewInstrumentation(noop.NewTracerProvider(), metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gemini := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil }, Instrumentation: i}
 	bill := shopbrain.BookingBill{Number: "secret-tax-id", SellerTaxID: "secret-tax-id", Description: "เครื่องใช้", TotalSatang: 10700}
 	advice := shopbrain.BookingAdvice{Direction: "purchase", Candidates: []shopbrain.CodeName{{Code: "500", Name: "อุปกรณ์"}, {Code: "200", Name: "เจ้าหนี้"}}}
-	proposed, err := gemini.ProposeBooking(context.Background(), bill, advice)
+	proposed, err := gemini.ProposeBooking(ctx, bill, advice)
 	if err != nil || !applyFallback(&advice, proposed, bill.TotalSatang) || len(advice.Lines) != 2 {
 		t.Fatalf("fallback did not produce a valid draft: %+v %v", proposed, err)
+	}
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(ctx, &data); err != nil {
+		t.Fatal(err)
+	}
+	tokens := map[string]int64{}
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name == "booking.gemini.tokens" {
+				for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					kind, _ := point.Attributes.Value(attribute.Key("booking.token.kind"))
+					op, _ := point.Attributes.Value(attribute.Key("gen_ai.operation.name"))
+					tokens[op.AsString()+"/"+kind.AsString()] = point.Value
+				}
+			}
+		}
+	}
+	if len(tokens) != 3 || tokens["propose_booking/input"] != 100 || tokens["propose_booking/output"] != 40 || tokens["propose_booking/total"] != 152 {
+		t.Fatalf("unexpected token counters: %v", tokens)
 	}
 }
