@@ -24,6 +24,9 @@ func corsMethods(path string) string {
 	if strings.HasPrefix(path, "/billscan/api/v1/shop-brain/knowledge/") {
 		return "POST, GET, PUT, DELETE, OPTIONS"
 	}
+	if strings.HasPrefix(path, "/billscan/api/v1/booking/") {
+		return "POST, GET, PUT, OPTIONS"
+	}
 	return "POST, GET, OPTIONS"
 }
 

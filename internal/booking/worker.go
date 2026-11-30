@@ -17,7 +17,7 @@ const (
 // Implementations can return an existing artifact for the same version.
 type Processor interface {
 	Read(ctx context.Context, source Source) (evidenceID string, err error)
-	Draft(ctx context.Context, source Source, evidenceID string) (draftID string, err error)
+	Draft(ctx context.Context, job Job) (draftID string, err error)
 }
 
 type ProcessingError struct {
@@ -65,7 +65,10 @@ func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage) (bool
 		return true, w.store.Advance(ctx, lease, resultID, now)
 	}
 	if errors.Is(stageErr, ErrMorePages) {
-		return true, w.store.continueStage(ctx, lease, now)
+		return true, w.store.continueStage(ctx, lease, "page_checkpoint", now)
+	}
+	if errors.Is(stageErr, ErrMoreDrafts) {
+		return true, w.store.continueStage(ctx, lease, "document_checkpoint", now)
 	}
 	if ctx.Err() != nil {
 		return true, ctx.Err()
@@ -84,7 +87,7 @@ func (w *Worker) process(ctx context.Context, job Job) (string, error) {
 	case StageEvidence:
 		return w.processor.Read(ctx, job.Source)
 	case StageDraft:
-		return w.processor.Draft(ctx, job.Source, job.EvidenceID)
+		return w.processor.Draft(ctx, job)
 	default:
 		return "", &ProcessingError{Code: "unsupported_stage"}
 	}

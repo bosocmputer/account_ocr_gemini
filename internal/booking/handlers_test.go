@@ -58,6 +58,34 @@ func TestBookingPermissionsAreShopScoped(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("unauthorized submission: %d %s", rec.Code, rec.Body)
 	}
+	rec = requestBooking(router, "GET", "/jobs?shopid=shop-a&group_id=images-1", "shop-b", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized current-job lookup: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestBookingCurrentJobUsesTheCanonicalSourceVersion(t *testing.T) {
+	s, ctx := testStore(t)
+	job := submitFixture(t, ctx, s, "shop-a", time.Now().UTC())
+	source := job.Source
+	router := gin.New()
+	Handlers{
+		Store: s, Authorize: func(context.Context, string, string) error { return nil },
+		Resolve: func(_ context.Context, shopID string, groups []string) (map[string]Source, error) {
+			if shopID != job.Source.ShopID || len(groups) != 1 || groups[0] != job.Source.GroupID {
+				t.Fatalf("unexpected resolver inputs: %s %v", shopID, groups)
+			}
+			return map[string]Source{source.GroupID: source}, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
+	path := "/jobs?shopid=shop-a&group_id=" + job.Source.GroupID
+	if rec := requestBooking(router, "GET", path, "shop-a", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), job.ID) {
+		t.Fatalf("current job missing: %d %s", rec.Code, rec.Body)
+	}
+	source.Version = strings.Repeat("e", 64)
+	if rec := requestBooking(router, "GET", path, "shop-a", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("changed source returned old job: %d %s", rec.Code, rec.Body)
+	}
 }
 
 func TestBookingHTTPPersistsBatchAndReportsEachSource(t *testing.T) {

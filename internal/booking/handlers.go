@@ -30,7 +30,9 @@ type Handlers struct {
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.POST("/jobs", h.submit)
+	routes.GET("/jobs", h.currentJob)
 	routes.GET("/jobs/:id", h.job)
+	routes.PUT("/jobs/:id/grouping", h.grouping)
 	routes.GET("/jobs/:id/evidence", h.evidence)
 	routes.GET("/jobs/:id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
@@ -45,14 +47,7 @@ type submitRequest struct {
 
 func (h Handlers) submit(c *gin.Context) {
 	var req submitRequest
-	body := http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
-	decoder := json.NewDecoder(body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
-		writeError(c, ErrInput)
-		return
-	}
-	if !h.allowed(c, req.ShopID) {
+	if !readBookingRequest(c, &req) || !h.allowed(c, req.ShopID) {
 		return
 	}
 	ctx := c.Request.Context()
@@ -83,6 +78,17 @@ func (h Handlers) submit(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusAccepted, batch)
+}
+
+func readBookingRequest(c *gin.Context, target any) bool {
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		writeError(c, ErrInput)
+		return false
+	}
+	return true
 }
 
 func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[string]Outcome) error {
@@ -134,6 +140,61 @@ func (h Handlers) job(c *gin.Context) {
 	c.JSON(http.StatusOK, job)
 }
 
+func (h Handlers) currentJob(c *gin.Context) {
+	shopID, groupID := c.Query("shopid"), c.Query("group_id")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	if !identifier.MatchString(groupID) {
+		writeError(c, ErrInput)
+		return
+	}
+	ctx := c.Request.Context()
+	sources, err := h.Resolve(ctx, shopID, []string{groupID})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	source, ok := sources[groupID]
+	if !ok || source.ShopID != shopID || source.GroupID != groupID {
+		writeError(c, ErrNotFound)
+		return
+	}
+	job, err := h.Store.FindSource(ctx, source)
+	if errors.Is(err, ErrNotFound) {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, job)
+}
+
+type groupingRequest struct {
+	ShopID          string  `json:"shopid"`
+	ExpectedVersion *int64  `json:"expected_version"`
+	Documents       [][]int `json:"documents"`
+}
+
+func (h Handlers) grouping(c *gin.Context) {
+	var req groupingRequest
+	if !readBookingRequest(c, &req) || !h.allowed(c, req.ShopID) {
+		return
+	}
+	if req.ExpectedVersion == nil || *req.ExpectedVersion < 0 {
+		writeError(c, ErrInput)
+		return
+	}
+	job, err := h.Store.SetGrouping(c.Request.Context(), req.ShopID, c.Param("id"), *req.ExpectedVersion, req.Documents, time.Now())
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, job)
+}
+
 func (h Handlers) draft(c *gin.Context) {
 	shopID := c.Query("shopid")
 	if !h.allowed(c, shopID) {
@@ -145,16 +206,34 @@ func (h Handlers) draft(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if job.DraftID == "" {
+	documentID := c.Param("document_id")
+	draftID := job.DraftID
+	if job.Grouping != nil && documentID != "" {
+		draftID = ""
+		for _, document := range job.Grouping.Documents {
+			if document.ID == documentID {
+				draftID = document.DraftID
+				break
+			}
+		}
+		if draftID == "" {
+			writeError(c, ErrNotFound)
+			return
+		}
+	}
+	if draftID == "" {
 		c.JSON(http.StatusConflict, gin.H{"error": "draft_pending"})
 		return
 	}
-	draft, err := h.Store.GetDraft(ctx, shopID, job.DraftID)
+	draft, err := h.Store.GetDraft(ctx, shopID, draftID)
+	if errors.Is(err, ErrNotFound) && job.Grouping != nil && documentID != "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "draft_pending"})
+		return
+	}
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	documentID := c.Param("document_id")
 	if draft.Source != job.Source || draft.EvidenceID != job.EvidenceID ||
 		(documentID != "" && documentID != draft.DocumentID) {
 		writeError(c, ErrNotFound)
@@ -165,6 +244,7 @@ func (h Handlers) draft(c *gin.Context) {
 
 type pageEvidenceView struct {
 	PageRef
+	Ordinal int            `json:"ordinal"`
 	Reading *ExtractedPage `json:"reading,omitempty"`
 }
 
@@ -201,8 +281,8 @@ func (h Handlers) evidence(c *gin.Context) {
 	start := min(offset, len(evidence.Pages))
 	stop := min(start+limit, len(evidence.Pages))
 	pages := make([]pageEvidenceView, 0, stop-start)
-	for _, ref := range evidence.Pages[start:stop] {
-		view := pageEvidenceView{PageRef: ref}
+	for index, ref := range evidence.Pages[start:stop] {
+		view := pageEvidenceView{PageRef: ref, Ordinal: start + index + 1}
 		if ref.ReadID != "" {
 			reading, err := h.Store.GetPage(ctx, shopID, ref.ReadID)
 			if err != nil {
@@ -268,6 +348,8 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusNotFound, "not_found"
 	case errors.Is(err, ErrSubmissionConflict):
 		code, message = http.StatusConflict, "submission_conflict"
+	case errors.Is(err, ErrVersionConflict):
+		code, message = http.StatusConflict, "version_conflict"
 	}
 	c.JSON(code, gin.H{"error": message})
 }

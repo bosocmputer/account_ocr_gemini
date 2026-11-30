@@ -8,15 +8,15 @@ import (
 
 type testProcessor struct {
 	read  func(context.Context, Source) (string, error)
-	draft func(context.Context, Source, string) (string, error)
+	draft func(context.Context, Job) (string, error)
 }
 
 func (p testProcessor) Read(ctx context.Context, source Source) (string, error) {
 	return p.read(ctx, source)
 }
 
-func (p testProcessor) Draft(ctx context.Context, source Source, evidenceID string) (string, error) {
-	return p.draft(ctx, source, evidenceID)
+func (p testProcessor) Draft(ctx context.Context, job Job) (string, error) {
+	return p.draft(ctx, job)
 }
 
 func TestWorkerRestartsBetweenStagesWithoutReadingAgain(t *testing.T) {
@@ -32,9 +32,9 @@ func TestWorkerRestartsBetweenStagesWithoutReadingAgain(t *testing.T) {
 			}
 			return "evidence-1", nil
 		},
-		draft: func(_ context.Context, source Source, evidenceID string) (string, error) {
-			if source != job.Source || evidenceID != "evidence-1" {
-				t.Fatalf("invalid draft input: %+v, %q", source, evidenceID)
+		draft: func(_ context.Context, current Job) (string, error) {
+			if current.Source != job.Source || current.EvidenceID != "evidence-1" {
+				t.Fatalf("invalid draft input: %+v, %q", current.Source, current.EvidenceID)
 			}
 			return "draft-1", nil
 		},
@@ -121,7 +121,7 @@ func TestEvidenceDispatchRotatesShopsAndLeavesDraftStagesReady(t *testing.T) {
 			sequence = append(sequence, source.ShopID)
 			return "evidence-for-" + source.GroupID, nil
 		},
-		draft: func(context.Context, Source, string) (string, error) {
+		draft: func(context.Context, Job) (string, error) {
 			t.Fatal("OCR pilot picked up a draft stage")
 			return "", nil
 		},
@@ -155,9 +155,9 @@ func TestBookingDispatchProcessesTheDraftAfterEvidence(t *testing.T) {
 			stages = append(stages, StageEvidence)
 			return "evidence-1", nil
 		},
-		draft: func(_ context.Context, _ Source, evidenceID string) (string, error) {
-			if evidenceID != "evidence-1" {
-				t.Fatalf("unexpected downstream evidence %q", evidenceID)
+		draft: func(_ context.Context, current Job) (string, error) {
+			if current.EvidenceID != "evidence-1" {
+				t.Fatalf("unexpected downstream evidence %q", current.EvidenceID)
 			}
 			stages = append(stages, StageDraft)
 			return "draft-1", nil

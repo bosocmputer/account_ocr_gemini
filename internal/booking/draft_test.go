@@ -88,7 +88,7 @@ func TestDraftWorkerPersistsRuleAndTaxReadiness(t *testing.T) {
 	if result.Code != http.StatusNotFound {
 		t.Fatalf("different shop could look up a generated draft: %d %s", result.Code, result.Body)
 	}
-	reused, err := d.Draft(ctx, job.Source, evidenceID)
+	reused, err := d.Draft(ctx, saved)
 	if err != nil || reused != draft.ID || calls != 1 {
 		t.Fatalf("draft was not reused: %q %v (%d calls)", reused, err, calls)
 	}
@@ -101,7 +101,8 @@ func TestDraftAsksForGroupingWhenEvidenceContainsDifferentBills(t *testing.T) {
 		t.Fatal("mixed headers reached the accounting decision")
 		return shopbrain.BookingAdvice{}, nil
 	}}
-	draftID, err := d.Draft(ctx, job.Source, id)
+	job.EvidenceID = id
+	draftID, err := d.Draft(ctx, job)
 	if err != nil {
 		t.Fatal(err)
 	}

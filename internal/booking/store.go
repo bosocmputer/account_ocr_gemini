@@ -49,7 +49,7 @@ func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, 
 	}
 	now = now.UTC()
 	source.Version = strings.ToLower(source.Version)
-	filter := bson.M{"shopid": source.ShopID, "group_id": source.GroupID, "source_version": source.Version}
+	filter := sourceScope(source)
 	queued := Job{
 		ID: uuid.NewString(), Source: source, Status: StatusQueued, Stage: StageEvidence,
 		Revision: 1, CreatedAt: now, UpdatedAt: now, NextAttemptAt: &now,
@@ -64,6 +64,19 @@ func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, 
 		err = s.jobs.FindOne(ctx, filter).Decode(&actual)
 	}
 	return actual, mapNotFound(err)
+}
+
+func (s *Store) FindSource(ctx context.Context, source Source) (Job, error) {
+	if !source.valid() {
+		return Job{}, ErrInput
+	}
+	var job Job
+	err := s.jobs.FindOne(ctx, sourceScope(source)).Decode(&job)
+	return job, mapNotFound(err)
+}
+
+func sourceScope(source Source) bson.M {
+	return bson.M{"shopid": source.ShopID, "group_id": source.GroupID, "source_version": strings.ToLower(source.Version)}
 }
 
 func (s *Store) Get(ctx context.Context, shopID, jobID string) (Job, error) {
@@ -154,8 +167,8 @@ func (s *Store) park(ctx context.Context, lease Lease, reason string, now time.T
 	}, bson.M{"lease_until": ""})
 }
 
-func (s *Store) continueStage(ctx context.Context, lease Lease, now time.Time) error {
-	return s.transition(ctx, lease, now, StatusQueued, "page_checkpoint", "", bson.M{
+func (s *Store) continueStage(ctx context.Context, lease Lease, reason string, now time.Time) error {
+	return s.transition(ctx, lease, now, StatusQueued, reason, "", bson.M{
 		"status": StatusQueued, "stage_attempt": 0, "next_attempt_at": now.UTC(),
 	}, bson.M{"lease_until": ""})
 }

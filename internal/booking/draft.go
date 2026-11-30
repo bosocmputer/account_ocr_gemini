@@ -9,6 +9,7 @@ import (
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const (
@@ -20,6 +21,8 @@ const (
 	DraftAI          = "ai_fallback"
 	draftSchema      = "1"
 )
+
+var ErrMoreDrafts = errors.New("booking has more grouped drafts to generate")
 
 type TaxReview struct {
 	State        string `bson:"state" json:"state"`
@@ -60,38 +63,101 @@ func (s *Store) GetDraft(ctx context.Context, shopID, id string) (Draft, error) 
 	return draft, mapNotFound(err)
 }
 
-func (s DraftService) Draft(ctx context.Context, source Source, evidenceID string) (string, error) {
-	id := evidenceKey(source.ShopID, source.GroupID, source.Version, evidenceID, draftSchema)
-	if _, err := s.Store.GetDraft(ctx, source.ShopID, id); err == nil {
-		return id, nil
-	} else if !errors.Is(err, ErrNotFound) {
-		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+func (s *Store) existingDrafts(ctx context.Context, shopID string, documents []GroupDocument) (map[string]bool, error) {
+	ids := make([]string, len(documents))
+	for i, document := range documents {
+		ids[i] = document.DraftID
 	}
-	evidence, err := s.Store.GetEvidence(ctx, source.ShopID, evidenceID)
-	if errors.Is(err, ErrNotFound) || (err == nil && evidence.Source != source) {
+	cursor, err := s.draftsCollection().Find(ctx, bson.M{"shopid": shopID, "_id": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return nil, err
+	}
+	var results []struct {
+		ID string `bson:"_id"`
+	}
+	if err := cursor.All(ctx, &results); err != nil {
+		return nil, err
+	}
+	existing := make(map[string]bool, len(results))
+	for _, result := range results {
+		existing[result.ID] = true
+	}
+	return existing, nil
+}
+
+func (s DraftService) Draft(ctx context.Context, job Job) (string, error) {
+	evidence, err := s.Store.GetEvidence(ctx, job.Source.ShopID, job.EvidenceID)
+	if errors.Is(err, ErrNotFound) || (err == nil && evidence.Source != job.Source) {
 		return "", &ProcessingError{Code: "draft_evidence_missing"}
 	}
 	if err != nil {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
-	draft := Draft{ID: id, Source: source, EvidenceID: evidenceID, Version: 1}
-	bill, facts, err := s.Store.readBill(ctx, evidence)
+	if job.Grouping != nil {
+		return s.draftGrouped(ctx, evidence, job.Grouping.Documents)
+	}
+	source := evidence.Source
+	id := evidenceKey(source.ShopID, source.GroupID, source.Version, evidence.ID, draftSchema)
+	documentID := evidenceKey(source.ShopID, source.GroupID, source.Version, "document", "1")
+	if _, err := s.Store.GetDraft(ctx, source.ShopID, id); err == nil {
+		return id, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+	}
+	return id, s.persistDraft(ctx, evidence, id, documentID, false)
+}
+
+func (s DraftService) draftGrouped(ctx context.Context, evidence Evidence, documents []GroupDocument) (string, error) {
+	if len(documents) == 0 {
+		return "", &ProcessingError{Code: "grouping_invalid"}
+	}
+	existing, err := s.Store.existingDrafts(ctx, evidence.Source.ShopID, documents)
 	if err != nil {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+	}
+	written := false
+	for _, document := range documents {
+		if existing[document.DraftID] {
+			continue
+		}
+		if written {
+			return "", ErrMoreDrafts
+		}
+		subset := evidence
+		subset.Pages = make([]PageRef, 0, len(document.Pages))
+		for _, ordinal := range document.Pages {
+			if ordinal < 1 || ordinal > len(evidence.Pages) {
+				return "", &ProcessingError{Code: "grouping_invalid"}
+			}
+			subset.Pages = append(subset.Pages, evidence.Pages[ordinal-1])
+		}
+		if err := s.persistDraft(ctx, subset, document.DraftID, document.ID, true); err != nil {
+			return "", err
+		}
+		written = true
+	}
+	return documents[0].DraftID, nil
+}
+
+func (s DraftService) persistDraft(ctx context.Context, evidence Evidence, id, documentID string, grouped bool) error {
+	draft := Draft{ID: id, Source: evidence.Source, EvidenceID: evidence.ID, Version: 1}
+	bill, facts, err := s.Store.readBill(ctx, evidence)
+	if err != nil {
+		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
 	draft.Number, draft.DocumentType, draft.Currency, draft.TotalSatang = bill.Number, bill.DocumentType, bill.Currency, bill.TotalSatang
 	draft.VAT = taxReview(bill.VATSatang, bill.SubtotalSatang)
 	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase)
-	if !facts.mixed {
-		draft.DocumentID = evidenceKey(source.ShopID, source.GroupID, source.Version, "document", "1")
+	if grouped || !facts.mixed {
+		draft.DocumentID = documentID
 	}
 	if err := s.decide(ctx, &draft, bill, facts); err != nil {
-		return "", err
+		return err
 	}
 	if err := insertMissing(ctx, s.Store.draftsCollection(), id, draft); err != nil {
-		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
-	return id, nil
+	return nil
 }
 
 func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {

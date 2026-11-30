@@ -10,3 +10,9 @@ func TestKnowledgeCorsMethods(t *testing.T) {
 		t.Fatalf("existing methods = %q", got)
 	}
 }
+
+func TestBookingCorsMethods(t *testing.T) {
+	if got := corsMethods("/billscan/api/v1/booking/jobs/abc/grouping"); got != "POST, GET, PUT, OPTIONS" {
+		t.Fatalf("booking methods = %q", got)
+	}
+}

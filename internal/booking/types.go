@@ -8,10 +8,11 @@ import (
 )
 
 var (
-	ErrNotFound   = errors.New("booking job not found")
-	ErrLeaseLost  = errors.New("booking worker lease lost")
-	ErrInput      = errors.New("invalid booking job input")
-	ErrContention = errors.New("booking queue contention")
+	ErrNotFound        = errors.New("booking job not found")
+	ErrLeaseLost       = errors.New("booking worker lease lost")
+	ErrInput           = errors.New("invalid booking job input")
+	ErrContention      = errors.New("booking queue contention")
+	ErrVersionConflict = errors.New("booking review version conflict")
 )
 
 type Status string
@@ -73,6 +74,7 @@ type Job struct {
 	LeaseUntil    *time.Time `bson:"lease_until,omitempty" json:"-"`
 	EvidenceID    string     `bson:"evidence_id,omitempty" json:"evidence_id,omitempty"`
 	DraftID       string     `bson:"draft_id,omitempty" json:"draft_id,omitempty"`
+	Grouping      *Grouping  `bson:"grouping,omitempty" json:"grouping,omitempty"`
 	Events        []Event    `bson:"events" json:"events"`
 }
 
