@@ -1,0 +1,117 @@
+package shopbrain
+
+import "testing"
+
+func bookingBillFixture() BookingBill {
+	vat := int64(700)
+	return BookingBill{
+		Date: "2026-01-12", SellerTaxID: "0105500000001", BuyerName: "ร้านทดสอบ",
+		Description: "ซื้อของ", TotalSatang: 10700, VATSatang: &vat,
+	}
+}
+
+func TestBookingAdviceAppliesDatedStoreRuleFirst(t *testing.T) {
+	b := build(t)
+	bill := bookingBillFixture()
+	rule := KnowledgeItem{ID: "rule-a", Active: true, Kind: "rule", Revision: 3, Data: KnowledgeData{
+		PartyTaxID: bill.SellerTaxID, BillType: "purchase", EffectiveDate: "2026-01-10",
+		Lines: []KnowledgeLine{{AccountCode: "53000", Side: "D"}, {AccountCode: "11541", Side: "D", Basis: "vat"}, {AccountCode: "11111", Side: "C"}},
+	}}
+	advice := b.AdviseBooking(bill, []KnowledgeItem{rule})
+	if advice.Source != BookingRule || advice.Direction != "purchase" || len(advice.Rules) != 1 ||
+		advice.Rules[0].ID != rule.ID || advice.Rules[0].Revision != 3 || len(advice.Lines) != 3 ||
+		advice.Lines[0].Code != "53000" || advice.Lines[0].AmountSatang != 10000 ||
+		advice.Lines[1].AmountSatang != 700 {
+		t.Fatalf("rule must override history and retain its revision: %+v", advice)
+	}
+	bill.Date = "2026-01-09"
+	if got := b.AdviseBooking(bill, []KnowledgeItem{rule}); got.Source != BookingHistory || len(got.Refs) != 3 {
+		t.Fatalf("future rule applied, or dated historical entries missing: %+v", got)
+	}
+}
+
+func TestBookingAdviceUsesComparableHistoryAndDatedRemap(t *testing.T) {
+	m, journals, images := fixture()
+	c1 := creditor("C1", "0105500000001")
+	var conflicting Journal = purchase("other-format", 4, c1, "53000", 100)
+	conflicting.DocFormat = "OJ"
+	conflicting.AccountDescription = "ซื้อเครื่องมือช่าง"
+	journals = append(journals, conflicting)
+	b := Build(m, journals, images, 0, mechanicsOptions(day(10)))
+	bill := bookingBillFixture()
+	bill.Description = journals[0].AccountDescription
+	remap := KnowledgeItem{ID: "remap", Kind: "remap", Active: true, Revision: 2, Data: KnowledgeData{
+		EffectiveDate: "2026-01-11", FromAccount: "51212", ToAccount: "99999",
+	}}
+	got := b.AdviseBooking(bill, []KnowledgeItem{remap})
+	if got.Source != BookingHistory || len(got.Refs) != 3 || len(got.Rules) != 1 || !hasBookingAccount(got.Lines, "99999", 10000) {
+		t.Fatalf("historical match and dated remap not preferred: %+v", got)
+	}
+	bill.Date = "2026-01-09"
+	got = b.AdviseBooking(bill, []KnowledgeItem{remap})
+	if len(got.Rules) != 0 || !hasBookingAccount(got.Lines, "51212", 10000) {
+		t.Fatalf("remap used before effective date: %+v", got)
+	}
+}
+
+func TestBookingAdviceReturnsBothWaysWhenPaymentHistoryConflicts(t *testing.T) {
+	m, journals, images := fixture()
+	m.Accounts = append(m.Accounts, Account{Code: "21000", Name: "เจ้าหนี้การค้า"})
+	for i := 0; i < 3; i++ {
+		journals[i].AccountDescription = "ซื้ออะไหล่ ชำระแล้ว"
+	}
+	credit := purchase("credit", 5, creditor("C1", "0105500000001"), "51212", 100)
+	credit.Details[2].AccountCode = "21000"
+	credit.AccountDescription = "ซื้ออะไหล่ ค้างชำระ"
+	journals = append(journals, credit)
+	b := Build(m, journals, images, 0, mechanicsOptions(day(10)))
+	bill := bookingBillFixture()
+	bill.Description = "ซื้ออะไหล่"
+	got := b.AdviseBooking(bill, nil)
+	if got.Source != BookingConflict || len(got.Options) != 2 || len(got.Lines) != 0 || got.Question == "" {
+		t.Fatalf("conflicting history should ask a question: %+v", got)
+	}
+	bill.Payment = "ค้างชำระ"
+	got = b.AdviseBooking(bill, nil)
+	if got.Source != BookingHistory || !hasBookingAccount(got.Lines, "21000", 10700) {
+		t.Fatalf("printed settlement failed to disambiguate history: %+v", got)
+	}
+}
+
+func TestBookingAdviceColdStartOffersChartOnlyAndRequiresBillDate(t *testing.T) {
+	m, _, images := fixture()
+	b := Build(m, nil, images, 0, mechanicsOptions(day(10)))
+	bill := bookingBillFixture()
+	got := b.AdviseBooking(bill, nil)
+	if got.Source != BookingNoHistory || len(got.Refs) != 0 || len(got.Candidates) != len(m.Accounts) {
+		t.Fatalf("cold start evidence or allowed chart is wrong: %+v", got)
+	}
+	bill.Date = ""
+	got = b.AdviseBooking(bill, nil)
+	if got.Source != BookingMissing || got.Question == "" {
+		t.Fatalf("missing bill date did not block the dated decision: %+v", got)
+	}
+}
+
+func TestBookingAdviceNeverInfersMissingTaxFromHistory(t *testing.T) {
+	bill := bookingBillFixture()
+	bill.VATSatang = nil
+	got := build(t).AdviseBooking(bill, nil)
+	if got.Source != BookingHistory || got.VAT == nil || len(got.Lines) == 0 {
+		t.Fatalf("expected a historical shape and tax context: %+v", got)
+	}
+	for _, line := range got.Lines {
+		if line.AmountSatang != 0 {
+			t.Fatalf("OCR never supplied VAT, but historical amounts were inferred: %+v", got)
+		}
+	}
+}
+
+func hasBookingAccount(lines []BookingLine, code string, satang int64) bool {
+	for _, line := range lines {
+		if line.Code == code && line.AmountSatang == satang {
+			return true
+		}
+	}
+	return false
+}

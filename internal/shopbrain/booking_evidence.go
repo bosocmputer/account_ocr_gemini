@@ -1,0 +1,414 @@
+package shopbrain
+
+import (
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	BookingRule      = "shop_rule"
+	BookingHistory   = "history"
+	BookingConflict  = "conflicting_history"
+	BookingNoHistory = "no_history"
+	BookingMissing   = "missing_information"
+)
+
+// BookingBill carries the observed facts from one document. A nil tax amount
+// means the document has not established it, independently of an explicit zero.
+type BookingBill struct {
+	GroupID, Date, DocumentType, Number, Description, Payment string
+	SellerName, SellerTaxID, BuyerName, BuyerTaxID, Currency  string
+	TotalSatang                                               int64
+	VATSatang, WHTSatang, SubtotalSatang                      *int64
+}
+
+type BookingLine struct {
+	Code         string `bson:"account_code" json:"account_code"`
+	Name         string `bson:"account_name" json:"account_name"`
+	Side         string `bson:"side" json:"side"`
+	AmountSatang int64  `bson:"amount_satang" json:"amount_satang"`
+}
+
+type BookingReference struct {
+	ID        string    `bson:"journal_id" json:"journal_id"`
+	Number    string    `bson:"number" json:"number"`
+	Date      string    `bson:"date" json:"date"`
+	Source    Source    `bson:"source" json:"source"`
+	VersionAt time.Time `bson:"version_at" json:"version_at"`
+}
+
+type BookingRuleRef struct {
+	ID       string `bson:"id" json:"id"`
+	Kind     string `bson:"kind" json:"kind"`
+	Revision int64  `bson:"revision" json:"revision"`
+}
+
+type BookingOption struct {
+	Payment string             `bson:"payment,omitempty" json:"payment,omitempty"`
+	Lines   []BookingLine      `bson:"lines" json:"lines"`
+	Refs    []BookingReference `bson:"refs" json:"refs"`
+}
+
+type BookingAdvice struct {
+	Source     string             `bson:"source" json:"source"`
+	Direction  string             `bson:"direction,omitempty" json:"direction,omitempty"`
+	Date       string             `bson:"date,omitempty" json:"date,omitempty"`
+	PartyCode  string             `bson:"party_code,omitempty" json:"party_code,omitempty"`
+	DocFormat  string             `bson:"docformat,omitempty" json:"docformat,omitempty"`
+	BookCode   string             `bson:"bookcode,omitempty" json:"bookcode,omitempty"`
+	Question   string             `bson:"question,omitempty" json:"question,omitempty"`
+	Warnings   []string           `bson:"warnings,omitempty" json:"warnings,omitempty"`
+	Lines      []BookingLine      `bson:"lines,omitempty" json:"lines,omitempty"`
+	Refs       []BookingReference `bson:"refs,omitempty" json:"refs,omitempty"`
+	Rules      []BookingRuleRef   `bson:"rules,omitempty" json:"rules,omitempty"`
+	Options    []BookingOption    `bson:"options,omitempty" json:"options,omitempty"`
+	VAT        *VatInfo           `bson:"vat,omitempty" json:"vat,omitempty"`
+	WHT        *WhtInfo           `bson:"wht,omitempty" json:"wht,omitempty"`
+	Candidates []CodeName         `bson:"-" json:"-"`
+}
+
+// AdviseBooking finds rules and comparable journal references without
+// carrying over the MCP ladder's best-of-several document format fallback.
+func (b *Brain) AdviseBooking(bill BookingBill, items []KnowledgeItem) BookingAdvice {
+	date, err := parseDay(bill.Date)
+	if err != nil {
+		return BookingAdvice{Source: BookingMissing, Question: "ขอวันที่บนเอกสารเพื่อเลือกกฎที่มีผล"}
+	}
+	profile := profileOf(b.Master.Shop, knowledgeAliases(items))
+	kind := classifyBill(profile, billParty{bill.SellerName, bill.SellerTaxID}, billParty{bill.BuyerName, bill.BuyerTaxID})
+	answer := BookingAdvice{Date: dateText(date), Direction: kind.Direction, DocFormat: b.bookingDocFormat(bill.DocumentType)}
+	if kind.Direction == "unknown" {
+		answer.Source, answer.Question = BookingMissing, kind.Reason
+		return answer
+	}
+	partyKind := "creditor"
+	if kind.Direction == "sale" {
+		partyKind = "debtor"
+	}
+	party := b.resolveParty(mcpSuggestInput{
+		PartyName: kind.Counterparty.Name, TaxID: kind.Counterparty.TaxID, PartyKind: partyKind,
+	}, new(Suggestion))
+	answer.PartyCode = party.code
+	basis := knowledgeBill{
+		TaxID: party.tax, PartyCode: party.code, PartyKind: partyKind, Description: bill.Description,
+		DocFormat: answer.DocFormat, BillType: kind.Direction, Date: answer.Date,
+	}
+	if rule, overlap := chooseRule(items, basis); rule != nil {
+		answer.Source, answer.Rules = BookingRule, []BookingRuleRef{bookingRuleRef(*rule)}
+		answer.VAT, answer.WHT = rule.Data.VAT, rule.Data.WHT
+		answer.Lines = b.bookingLines(rule.Data, bill)
+		if overlap {
+			answer.Warnings = append(answer.Warnings, "มีกฎซ้อนกัน")
+		}
+	} else {
+		history := b.comparableHistory(bill, basis, kind.Counterparty.Name)
+		b.applyBookingHistory(&answer, bill, history)
+	}
+	if len(answer.Lines) > 0 {
+		b.remapBooking(&answer, items)
+	}
+	return answer
+}
+
+func (b *Brain) bookingDocFormat(label string) string {
+	label = normalizeName(label)
+	if label == "" {
+		return ""
+	}
+	match := ""
+	for _, format := range b.Master.Templates {
+		if normalizeName(format.DocCode) != label && normalizeName(format.Description) != label {
+			continue
+		}
+		if match != "" && match != format.DocCode {
+			return ""
+		}
+		match = format.DocCode
+	}
+	return match
+}
+
+type bookingHistory struct {
+	entries []entry
+}
+
+func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyName string) []bookingHistory {
+	payment := paymentKind(bill.Payment)
+	description := bookingDescription(bill.Description)
+	byShape := map[string]int{}
+	best, ways := 0, []bookingHistory{}
+	seen := map[string]bool{}
+	for i := len(b.entries) - 1; i >= 0; i-- {
+		e := b.entries[i]
+		if e.j.GuidFixed == "" || seen[e.j.GuidFixed] || e.src == SourceStatement ||
+			(bill.GroupID != "" && e.j.DocumentRef == bill.GroupID) ||
+			e.j.DocDate.IsZero() || dateText(e.j.DocDate) > traits.Date {
+			continue
+		}
+		facts := knowledgeBillForEntry(e)
+		kind := paymentKind(facts.Description)
+		if (facts.BillType != "" && facts.BillType != traits.BillType) || (payment != "" && kind != "" && payment != kind) ||
+			(traits.DocFormat != "" && facts.DocFormat != traits.DocFormat) {
+			continue
+		}
+		matchParty := traits.TaxID != "" && traits.TaxID == facts.TaxID ||
+			traits.PartyCode != "" && traits.PartyCode == facts.PartyCode && facts.PartyKind == traits.PartyKind ||
+			partyName != "" && facts.PartyKind == traits.PartyKind && normalizeName(e.party.Name) == normalizeName(partyName)
+		matchItems := description != "" && description == bookingDescription(facts.Description)
+		if !matchParty && (!matchItems || (facts.BillType == "" && traits.DocFormat == "")) {
+			continue
+		}
+		score := 0
+		if matchParty {
+			score += 4
+		}
+		if matchItems {
+			score += 2
+		}
+		if payment != "" && payment == kind {
+			score++
+		}
+		if score < best {
+			continue
+		}
+		if score > best {
+			best, ways, byShape = score, nil, map[string]int{}
+		}
+		seen[e.j.GuidFixed] = true
+		key := e.shape.fullKey()
+		index, ok := byShape[key]
+		if !ok {
+			index = len(ways)
+			byShape[key] = index
+			ways = append(ways, bookingHistory{})
+		}
+		ways[index].entries = append(ways[index].entries, e)
+	}
+	return ways
+}
+
+func (b *Brain) applyBookingHistory(answer *BookingAdvice, bill BookingBill, ways []bookingHistory) {
+	switch len(ways) {
+	case 0:
+		answer.Source = BookingNoHistory
+		answer.Candidates = b.bookingChartCandidates(bill, answer.Direction)
+	case 1:
+		entries := ways[0].entries
+		answer.Source, answer.Refs = BookingHistory, bookingReferences(entries)
+		answer.VAT, answer.WHT = entries[0].shape.VAT, entries[0].shape.WHT
+		answer.DocFormat, answer.BookCode = b.historyDocumentCodes(entries)
+		answer.Lines = b.bookingLines(historyRule(entries), bill)
+	default:
+		answer.Source = BookingConflict
+		answer.Question = "รายการอ้างอิงลงบัญชีหลายแบบ กรุณายืนยันวิธีชำระหรือเลือกตัวอย่างที่ตรงกับเอกสาร"
+		for _, way := range ways[:min(len(ways), 5)] {
+			answer.Options = append(answer.Options, BookingOption{
+				Payment: paymentKind(way.entries[0].j.AccountDescription),
+				Lines:   b.bookingLines(historyRule(way.entries), BookingBill{}), Refs: bookingReferences(way.entries),
+			})
+		}
+	}
+}
+
+func bookingReferences(entries []entry) []BookingReference {
+	refs := make([]BookingReference, 0, min(5, len(entries)))
+	for _, e := range entries[:min(5, len(entries))] {
+		version := e.j.UpdatedAt
+		if version.IsZero() {
+			version = e.when
+		}
+		refs = append(refs, BookingReference{
+			ID: e.j.GuidFixed, Number: e.j.DocNo, Date: dateText(e.j.DocDate), Source: e.src, VersionAt: version,
+		})
+	}
+	return refs
+}
+
+func bookingRuleRef(item KnowledgeItem) BookingRuleRef {
+	return BookingRuleRef{ID: item.ID, Kind: item.Kind, Revision: item.Revision}
+}
+
+func (b *Brain) historyDocumentCodes(entries []entry) (format, book string) {
+	format, book = entries[0].j.DocFormat, entries[0].j.BookCode
+	for _, e := range entries[1:] {
+		if e.j.DocFormat != format {
+			format = ""
+		}
+		if e.j.BookCode != book {
+			book = ""
+		}
+	}
+	for _, v := range b.Master.JournalBooks {
+		if v.Code == book {
+			return format, book
+		}
+	}
+	return format, ""
+}
+
+func historyRule(entries []entry) KnowledgeData {
+	v := entries[0].shape
+	data := KnowledgeData{VAT: v.VAT, WHT: v.WHT}
+	vat, wht := historyTaxAccount(entries[0], "vat"), historyTaxAccount(entries[0], "wht")
+	for _, e := range entries[1:] {
+		if vat != "" && vat != historyTaxAccount(e, "vat") {
+			vat = ""
+		}
+		if wht != "" && wht != historyTaxAccount(e, "wht") {
+			wht = ""
+		}
+	}
+	for _, line := range entries[0].lines {
+		l := KnowledgeLine{AccountCode: line.code, Side: line.side}
+		if key := line.code + line.side; key == vat && key != wht {
+			l.Basis = "vat"
+		} else if key == wht && key != vat {
+			l.Basis = "wht"
+		}
+		data.Lines = append(data.Lines, l)
+	}
+	return data
+}
+
+func historyTaxAccount(e entry, tax string) string {
+	var amount int64
+	if tax == "vat" {
+		for _, row := range e.j.Vats {
+			amount += satang(row.VatAmount)
+		}
+	} else {
+		for _, row := range e.j.Taxes {
+			amount += satang(row.TaxAmount)
+		}
+	}
+	if amount <= 0 {
+		return ""
+	}
+	key := ""
+	for _, line := range e.lines {
+		if satang(line.amount) == amount {
+			if key != "" {
+				return ""
+			}
+			key = line.code + line.side
+		}
+	}
+	return key
+}
+
+func (b *Brain) bookingLines(rule KnowledgeData, bill BookingBill) []BookingLine {
+	lines := make([]BookingLine, 0, len(rule.Lines))
+	knownVAT, knownWHT := false, false
+	handed, weighted := map[string]int{}, map[string]int{}
+	for _, l := range rule.Lines {
+		account, ok := b.chart[l.AccountCode]
+		if !ok || (l.Side != "D" && l.Side != "C") {
+			return nil
+		}
+		lines = append(lines, BookingLine{Code: l.AccountCode, Name: account.Name, Side: l.Side})
+		knownVAT = knownVAT || l.Basis == "vat"
+		knownWHT = knownWHT || l.Basis == "wht"
+		if l.Basis != "vat" && l.Basis != "wht" {
+			handed[l.Side]++
+			if l.Weight > 0 {
+				weighted[l.Side]++
+			}
+		}
+	}
+	vat, wht := bill.VATSatang, bill.WHTSatang
+	if bill.TotalSatang <= 0 || (vat == nil && (knownVAT || rule.VAT != nil)) || (wht == nil && (knownWHT || rule.WHT != nil)) ||
+		(vat != nil && *vat > 0 && !knownVAT) || (wht != nil && *wht > 0 && !knownWHT) ||
+		(handed["D"] > 1 && weighted["D"] != handed["D"]) ||
+		(handed["C"] > 1 && weighted["C"] != handed["C"]) {
+		return lines
+	}
+	in := mcpSuggestInput{TotalAmount: baht(bill.TotalSatang)}
+	if vat != nil {
+		in.VatAmount = baht(*vat)
+	}
+	if wht != nil {
+		in.WhtAmount = baht(*wht)
+	}
+	priced, _ := b.priceRule(rule, in)
+	for i, line := range priced.Lines {
+		lines[i].AmountSatang = satang(line.Amount)
+	}
+	return lines
+}
+
+func (b *Brain) remapBooking(advice *BookingAdvice, items []KnowledgeItem) {
+	remaps := remapsFor(items, advice.Date)
+	applied := map[string]bool{}
+	for i, line := range advice.Lines {
+		remap := remaps[line.Code]
+		if remap == nil {
+			continue
+		}
+		account, ok := b.chart[remap.Data.ToAccount]
+		if !ok {
+			advice.Warnings = append(advice.Warnings, "บัญชีปลายทางของกฎเปลี่ยนผังไม่อยู่ในผังของกิจการ")
+			continue
+		}
+		advice.Lines[i].Code, advice.Lines[i].Name = account.Code, account.Name
+		if !applied[remap.ID] {
+			advice.Rules = append(advice.Rules, bookingRuleRef(*remap))
+			applied[remap.ID] = true
+		}
+	}
+}
+
+func paymentKind(text string) string {
+	text = strings.ToLower(text)
+	for _, match := range []string{"ค้างชำระ", "ยังไม่ชำระ", "ยังไม่ได้ชำระ", "ชำระภายใน", "unpaid", "credit term"} {
+		if strings.Contains(text, match) {
+			return "outstanding"
+		}
+	}
+	for _, match := range []string{"ชำระแล้ว", "จ่ายแล้ว", "รับเงินแล้ว", "paid in full", "payment received"} {
+		if strings.Contains(text, match) {
+			return "paid"
+		}
+	}
+	return ""
+}
+
+var bookingPaymentTerms = strings.NewReplacer("ค้างชำระ", "", "ชำระแล้ว", "", "จ่ายแล้ว", "", "รับเงินแล้ว", "")
+
+func bookingDescription(text string) string {
+	return normalizeDescription(bookingPaymentTerms.Replace(text))
+}
+
+func (b *Brain) bookingChartCandidates(bill BookingBill, direction string) []CodeName {
+	description := normalizeDescription(bill.Description)
+	type candidate struct {
+		CodeName
+		score int
+	}
+	rows := make([]candidate, 0, len(b.Master.Accounts))
+	for _, a := range b.Master.Accounts {
+		if strings.TrimSpace(a.Code) == "" || strings.TrimSpace(a.Name) == "" {
+			continue
+		}
+		name, score := normalizeDescription(a.Name), 0
+		if name != "" && strings.Contains(description, name) {
+			score += 4
+		}
+		for _, anchor := range []string{"เงินสด", "เงินฝาก", "เจ้าหนี้", "ลูกหนี้", "ภาษี", "หัก ณ ที่จ่าย"} {
+			if strings.Contains(a.Name, anchor) {
+				score += 2
+				break
+			}
+		}
+		if direction == "sale" && strings.Contains(a.Name, "รายได้") || direction == "purchase" && strings.Contains(a.Name, "ค่า") {
+			score++
+		}
+		rows = append(rows, candidate{CodeName: CodeName{Code: a.Code, Name: a.Name}, score: score})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].score > rows[j].score })
+	out := make([]CodeName, 0, min(30, len(rows)))
+	for _, a := range rows[:min(30, len(rows))] {
+		out = append(out, a.CodeName)
+	}
+	return out
+}
