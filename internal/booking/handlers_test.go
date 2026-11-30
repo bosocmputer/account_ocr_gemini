@@ -1,0 +1,106 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+func requestBooking(router http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "/billscan/api/v1/booking"+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestBookingPermissionsAreShopScoped(t *testing.T) {
+	s, ctx := testStore(t)
+	job := submitFixture(t, ctx, s, "shop-a", time.Now().UTC())
+	router := gin.New()
+	auth := func(_ context.Context, token, shopID string) error {
+		if token == shopID {
+			return nil
+		}
+		return ErrForbidden
+	}
+	resolve := func(_ context.Context, shopID string, groups []string) (map[string]Source, error) {
+		t.Error("unauthorized submission consulted the shop sources")
+		return nil, errors.New("unauthorized lookup")
+	}
+	Handlers{Store: s, Authorize: auth, Resolve: resolve}.Register(router.Group("/billscan/api/v1/booking"))
+
+	allowed := requestBooking(router, "GET", "/jobs/"+job.ID+"?shopid=shop-a", "shop-a", "")
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("authorized lookup: %d %s", allowed.Code, allowed.Body)
+	}
+	for _, tt := range []struct {
+		query string
+		code  int
+	}{
+		{"shop-a", http.StatusForbidden},
+		{"shop-b", http.StatusNotFound},
+	} {
+		rec := requestBooking(router, "GET", "/jobs/"+job.ID+"?shopid="+tt.query, "shop-b", "")
+		if rec.Code != tt.code || strings.Contains(rec.Body.String(), "images-1") {
+			t.Fatalf("cross-shop lookup leaked job or status: %d %s", rec.Code, rec.Body)
+		}
+	}
+	rec := requestBooking(router, "POST", "/jobs", "shop-b", `{"shopid":"shop-a","submission_id":"request-a","groups":[{"group_id":"images-1"}]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized submission: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestBookingHTTPPersistsBatchAndReportsEachSource(t *testing.T) {
+	s, _ := testStore(t)
+	router := gin.New()
+	lookups := 0
+	Handlers{
+		Store: s, Authorize: func(context.Context, string, string) error { return nil },
+		Resolve: func(_ context.Context, shopID string, groups []string) (map[string]Source, error) {
+			lookups++
+			if shopID != "shop-a" || len(groups) != 2 {
+				t.Fatalf("resolver inputs: %s %v", shopID, groups)
+			}
+			return map[string]Source{"images-1": {ShopID: "shop-a", GroupID: "images-1", Version: fixtureVersion}}, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
+
+	const body = `{"shopid":"shop-a","submission_id":"batch-1","groups":[{"group_id":"images-1"},{"group_id":"missing"}]}`
+	post := requestBooking(router, "POST", "/jobs", "shop-a", body)
+	if post.Code != http.StatusAccepted {
+		t.Fatalf("POST: %d %s", post.Code, post.Body)
+	}
+	var batch Batch
+	if err := json.Unmarshal(post.Body.Bytes(), &batch); err != nil {
+		t.Fatal(err)
+	}
+	if batch.ID == "" || len(batch.Outcomes) != 2 || batch.Outcomes[0].JobID == "" || batch.Outcomes[1].ErrorCode != "source_not_ready" {
+		t.Fatalf("bad per-group acknowledgment: %s", post.Body)
+	}
+	replayed := requestBooking(router, "POST", "/jobs", "shop-a", body)
+	if replayed.Code != http.StatusAccepted || !strings.Contains(replayed.Body.String(), batch.ID) || lookups != 1 {
+		t.Fatalf("replay did not use durable acknowledgment: %d %s, lookups %d", replayed.Code, replayed.Body, lookups)
+	}
+	status := requestBooking(router, "GET", "/batches/"+batch.ID+"?shopid=shop-a&limit=1&offset=1", "shop-a", "")
+	var view BatchView
+	if err := json.Unmarshal(status.Body.Bytes(), &view); status.Code != http.StatusOK || err != nil {
+		t.Fatalf("batch status: %d %s, %v", status.Code, status.Body, err)
+	}
+	if len(view.Groups) != 1 || view.Groups[0].GroupID != "missing" || view.Counts["queued"] != 1 || view.Counts["source_not_ready"] != 1 {
+		t.Fatalf("batch summary must describe all groups even when paged: %s", status.Body)
+	}
+	collision := requestBooking(router, "POST", "/jobs", "shop-a", strings.Replace(body, "missing", "other", 1))
+	if collision.Code != http.StatusConflict {
+		t.Fatalf("same submission ID accepted a different payload: %d %s", collision.Code, collision.Body)
+	}
+}

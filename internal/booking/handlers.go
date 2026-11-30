@@ -1,0 +1,185 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+var (
+	ErrUnauthenticated = errors.New("booking authentication required")
+	ErrForbidden       = errors.New("booking permission denied")
+)
+
+// ResolveSources returns file groups from the canonical source after
+// authentication. It may omit groups that are missing or not ready.
+type ResolveSources func(context.Context, string, []string) (map[string]Source, error)
+
+type Handlers struct {
+	Store     *Store
+	Authorize func(context.Context, string, string) error
+	Resolve   ResolveSources
+}
+
+func (h Handlers) Register(routes *gin.RouterGroup) {
+	routes.POST("/jobs", h.submit)
+	routes.GET("/jobs/:id", h.job)
+	routes.GET("/batches/:id", h.batch)
+}
+
+type submitRequest struct {
+	ShopID       string         `json:"shopid"`
+	SubmissionID string         `json:"submission_id"`
+	Groups       []GroupRequest `json:"groups"`
+}
+
+func (h Handlers) submit(c *gin.Context) {
+	var req submitRequest
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		writeError(c, ErrInput)
+		return
+	}
+	if !h.allowed(c, req.ShopID) {
+		return
+	}
+	ctx := c.Request.Context()
+	batch, err := h.Store.BeginBatch(ctx, req.ShopID, req.SubmissionID, req.Groups, time.Now())
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	known := outcomeByGroup(batch)
+	if len(known) < len(batch.Groups) {
+		if err := h.acceptMissing(ctx, batch, known); err != nil {
+			writeError(c, err)
+			return
+		}
+		batch, err = h.Store.GetBatch(ctx, req.ShopID, batch.ID)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		known = outcomeByGroup(batch)
+	}
+	// Outcomes can be persisted by several concurrent requests. Present
+	// them in the original submission order regardless of insert timing.
+	batch.Outcomes = make([]Outcome, 0, len(known))
+	for _, group := range batch.Groups {
+		if outcome, ok := known[group.GroupID]; ok {
+			batch.Outcomes = append(batch.Outcomes, outcome)
+		}
+	}
+	c.JSON(http.StatusAccepted, batch)
+}
+
+func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[string]Outcome) error {
+	pending := make([]string, 0, len(batch.Groups)-len(known))
+	for _, group := range batch.Groups {
+		if _, ok := known[group.GroupID]; !ok {
+			pending = append(pending, group.GroupID)
+		}
+	}
+	sources, err := h.Resolve(ctx, batch.ShopID, pending)
+	if err != nil {
+		return err
+	}
+	for _, group := range batch.Groups {
+		if _, exists := known[group.GroupID]; exists {
+			continue
+		}
+		outcome := Outcome{GroupID: group.GroupID}
+		source, found := sources[group.GroupID]
+		switch {
+		case !found || source.ShopID != batch.ShopID || source.GroupID != group.GroupID:
+			outcome.ErrorCode = "source_not_ready"
+		case group.Version != "" && group.Version != strings.ToLower(source.Version):
+			outcome.ErrorCode = "source_changed"
+		default:
+			job, err := h.Store.Submit(ctx, source, time.Now())
+			if err != nil {
+				return err
+			}
+			outcome.JobID = job.ID
+		}
+		if err := h.Store.recordOutcome(ctx, batch, outcome); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h Handlers) job(c *gin.Context) {
+	shopID := c.Query("shopid")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	job, err := h.Store.Get(c.Request.Context(), shopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, job)
+}
+
+func (h Handlers) batch(c *gin.Context) {
+	shopID := c.Query("shopid")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	offset, offsetErr := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "50"))
+	if offsetErr != nil || limitErr != nil {
+		writeError(c, ErrInput)
+		return
+	}
+	view, err := h.Store.BatchStatus(c.Request.Context(), shopID, c.Param("id"), offset, limit)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, view)
+}
+
+func (h Handlers) allowed(c *gin.Context, shopID string) bool {
+	if !identifier.MatchString(shopID) {
+		writeError(c, ErrInput)
+		return false
+	}
+	token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+	if !ok || strings.TrimSpace(token) == "" {
+		writeError(c, ErrUnauthenticated)
+		return false
+	}
+	if err := h.Authorize(c.Request.Context(), strings.TrimSpace(token), shopID); err != nil {
+		writeError(c, err)
+		return false
+	}
+	return true
+}
+
+func writeError(c *gin.Context, err error) {
+	code, message := http.StatusServiceUnavailable, "booking_unavailable"
+	switch {
+	case errors.Is(err, ErrInput):
+		code, message = http.StatusBadRequest, "invalid_request"
+	case errors.Is(err, ErrUnauthenticated):
+		code, message = http.StatusUnauthorized, "unauthorized"
+	case errors.Is(err, ErrForbidden):
+		code, message = http.StatusForbidden, "forbidden"
+	case errors.Is(err, ErrNotFound):
+		code, message = http.StatusNotFound, "not_found"
+	case errors.Is(err, ErrSubmissionConflict):
+		code, message = http.StatusConflict, "submission_conflict"
+	}
+	c.JSON(code, gin.H{"error": message})
+}

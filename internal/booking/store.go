@@ -1,0 +1,189 @@
+package booking
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+type Store struct {
+	jobs    *mongo.Collection
+	batches *mongo.Collection
+}
+
+func NewStore(db *mongo.Database) *Store {
+	return &Store{jobs: db.Collection("booking_jobs"), batches: db.Collection("booking_batches")}
+}
+
+func (s *Store) EnsureIndexes(ctx context.Context) error {
+	_, err := s.jobs.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "shopid", Value: 1}, {Key: "group_id", Value: 1}, {Key: "source_version", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		},
+		{Keys: bson.D{{Key: "job_id", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}}},
+		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "lease_until", Value: 1}}},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = s.batches.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "submission_id", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "batch_id", Value: 1}}, Options: options.Index().SetUnique(true)},
+	})
+	return err
+}
+
+func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, error) {
+	if !source.valid() {
+		return Job{}, ErrInput
+	}
+	now = now.UTC()
+	source.Version = strings.ToLower(source.Version)
+	filter := bson.M{"shopid": source.ShopID, "group_id": source.GroupID, "source_version": source.Version}
+	queued := Job{
+		ID: uuid.NewString(), Source: source, Status: StatusQueued, Stage: StageEvidence,
+		Revision: 1, CreatedAt: now, UpdatedAt: now, NextAttemptAt: &now,
+		Events: []Event{{Sequence: 1, Stage: StageEvidence, Status: StatusQueued, At: now}},
+	}
+	var actual Job
+	err := s.jobs.FindOneAndUpdate(ctx, filter, bson.M{"$setOnInsert": queued},
+		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Decode(&actual)
+	if mongo.IsDuplicateKeyError(err) {
+		// Another caller may have inserted the same source between the
+		// upsert's search and insert. Always return that persisted job.
+		err = s.jobs.FindOne(ctx, filter).Decode(&actual)
+	}
+	return actual, mapNotFound(err)
+}
+
+func (s *Store) Get(ctx context.Context, shopID, jobID string) (Job, error) {
+	var job Job
+	err := s.jobs.FindOne(ctx, jobScope(shopID, jobID)).Decode(&job)
+	return job, mapNotFound(err)
+}
+
+func (s *Store) Claim(ctx context.Context, shopID string, now time.Time, duration time.Duration) (Lease, error) {
+	if !identifier.MatchString(shopID) || duration < time.Millisecond {
+		return Lease{}, ErrInput
+	}
+	now = now.UTC()
+	due := bson.M{
+		"shopid": shopID,
+		"$or": bson.A{
+			bson.M{"status": bson.M{"$in": []Status{StatusQueued, StatusRetryWait}}, "next_attempt_at": bson.M{"$lte": now}},
+			bson.M{"status": StatusRunning, "lease_until": bson.M{"$lte": now}},
+		},
+	}
+	sort := bson.D{{Key: "created_at", Value: 1}, {Key: "job_id", Value: 1}}
+	for range 8 {
+		var job Job
+		if err := s.jobs.FindOne(ctx, due, options.FindOne().SetSort(sort)).Decode(&job); err != nil {
+			return Lease{}, mapNotFound(err)
+		}
+		event := Event{
+			Sequence: job.Revision + 1, Stage: job.Stage, Status: StatusRunning,
+			Attempt: job.Attempt + 1, At: now,
+		}
+		if job.Status == StatusRunning {
+			event.Reason = "lease_expired"
+		}
+		filter := jobScope(shopID, job.ID)
+		filter["revision"] = job.Revision
+		update := bson.M{
+			"$set":   bson.M{"status": StatusRunning, "updated_at": now, "lease_until": now.Add(duration)},
+			"$unset": bson.M{"next_attempt_at": ""},
+			"$inc":   bson.M{"revision": 1, "attempt": 1, "stage_attempt": 1},
+			"$push":  bson.M{"events": event},
+		}
+		var claimed Job
+		err := s.jobs.FindOneAndUpdate(ctx, filter, update,
+			options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&claimed)
+		if !errors.Is(err, mongo.ErrNoDocuments) {
+			return Lease{Job: claimed}, err
+		}
+	}
+	return Lease{}, ErrContention
+}
+
+// Advance attaches a persisted result before changing the stage. Callers
+// persist the evidence or draft first and hand in its reference.
+func (s *Store) Advance(ctx context.Context, lease Lease, resultID string, now time.Time) error {
+	if !identifier.MatchString(resultID) {
+		return ErrInput
+	}
+	switch lease.Job.Stage {
+	case StageEvidence:
+		return s.transition(ctx, lease, now, StatusCompleted, "", resultID, bson.M{
+			"stage": StageDraft, "evidence_id": resultID, "status": StatusQueued,
+			"stage_attempt": 0, "next_attempt_at": now.UTC(),
+		}, bson.M{"lease_until": ""})
+	case StageDraft:
+		return s.transition(ctx, lease, now, StatusCompleted, "", resultID, bson.M{
+			"draft_id": resultID, "status": StatusCompleted,
+		}, bson.M{"lease_until": ""})
+	default:
+		return ErrInput
+	}
+}
+
+func (s *Store) park(ctx context.Context, lease Lease, reason string, now time.Time) error {
+	return s.transition(ctx, lease, now, StatusNeedsAction, reason, "", bson.M{
+		"status": StatusNeedsAction,
+	}, bson.M{"lease_until": ""})
+}
+
+func (s *Store) Defer(ctx context.Context, lease Lease, reason string, now, retryAt time.Time) error {
+	if !identifier.MatchString(reason) || retryAt.Sub(now) < time.Millisecond {
+		return ErrInput
+	}
+	return s.transition(ctx, lease, now, StatusRetryWait, reason, "", bson.M{
+		"status": StatusRetryWait, "next_attempt_at": retryAt.UTC(),
+	}, bson.M{"lease_until": ""})
+}
+
+func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, status Status, reason, resultID string, set, unset bson.M) error {
+	now = now.UTC()
+	job := lease.Job
+	filter := jobScope(job.Source.ShopID, job.ID)
+	filter["status"] = StatusRunning
+	filter["stage"] = job.Stage
+	filter["attempt"] = job.Attempt
+	filter["revision"] = job.Revision
+	filter["lease_until"] = bson.M{"$gt": now}
+	set["updated_at"] = now
+	update := bson.M{
+		"$set": set,
+		"$inc": bson.M{"revision": 1},
+		"$push": bson.M{"events": Event{
+			Sequence: job.Revision + 1, Stage: job.Stage, Status: status,
+			Attempt: job.Attempt, At: now, Reason: reason, ResultID: resultID,
+		}},
+	}
+	if len(unset) != 0 {
+		update["$unset"] = unset
+	}
+	result, err := s.jobs.UpdateOne(ctx, filter, update)
+	if err == nil && result.MatchedCount == 0 {
+		return ErrLeaseLost
+	}
+	return err
+}
+
+func jobScope(shopID, jobID string) bson.M {
+	return bson.M{"shopid": shopID, "job_id": jobID}
+}
+
+func mapNotFound(err error) error {
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return ErrNotFound
+	}
+	return err
+}
