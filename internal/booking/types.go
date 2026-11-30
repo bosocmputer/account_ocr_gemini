@@ -49,13 +49,16 @@ func (s Source) valid() bool {
 }
 
 type Event struct {
-	Sequence int64     `bson:"sequence" json:"sequence"`
-	Stage    Stage     `bson:"stage" json:"stage"`
-	Status   Status    `bson:"status" json:"status"`
-	Attempt  int64     `bson:"attempt" json:"attempt"`
-	At       time.Time `bson:"at" json:"at"`
-	Reason   string    `bson:"reason,omitempty" json:"reason,omitempty"`
-	ResultID string    `bson:"result_id,omitempty" json:"result_id,omitempty"`
+	Sequence     int64     `bson:"sequence" json:"sequence"`
+	Stage        Stage     `bson:"stage" json:"stage"`
+	Status       Status    `bson:"status" json:"status"`
+	Attempt      int64     `bson:"attempt" json:"attempt"`
+	At           time.Time `bson:"at" json:"at"`
+	Reason       string    `bson:"reason,omitempty" json:"reason,omitempty"`
+	ResultID     string    `bson:"result_id,omitempty" json:"result_id,omitempty"`
+	DocumentID   string    `bson:"document_id,omitempty" json:"document_id,omitempty"`
+	DraftVersion int64     `bson:"draft_version,omitempty" json:"draft_version,omitempty"`
+	Actor        string    `bson:"actor,omitempty" json:"actor,omitempty"`
 }
 
 type Job struct {
@@ -70,12 +73,13 @@ type Job struct {
 	CreatedAt    time.Time `bson:"created_at" json:"created_at"`
 	UpdatedAt    time.Time `bson:"updated_at" json:"updated_at"`
 
-	NextAttemptAt *time.Time `bson:"next_attempt_at,omitempty" json:"next_attempt_at,omitempty"`
-	LeaseUntil    *time.Time `bson:"lease_until,omitempty" json:"-"`
-	EvidenceID    string     `bson:"evidence_id,omitempty" json:"evidence_id,omitempty"`
-	DraftID       string     `bson:"draft_id,omitempty" json:"draft_id,omitempty"`
-	Grouping      *Grouping  `bson:"grouping,omitempty" json:"grouping,omitempty"`
-	Events        []Event    `bson:"events" json:"events"`
+	NextAttemptAt *time.Time        `bson:"next_attempt_at,omitempty" json:"next_attempt_at,omitempty"`
+	LeaseUntil    *time.Time        `bson:"lease_until,omitempty" json:"-"`
+	EvidenceID    string            `bson:"evidence_id,omitempty" json:"evidence_id,omitempty"`
+	DraftID       string            `bson:"draft_id,omitempty" json:"draft_id,omitempty"`
+	Grouping      *Grouping         `bson:"grouping,omitempty" json:"grouping,omitempty"`
+	ReviewHeads   map[string]string `bson:"review_heads,omitempty" json:"-"`
+	Events        []Event           `bson:"events" json:"events"`
 }
 
 // Lease carries the attempt that may advance this job. Each successful

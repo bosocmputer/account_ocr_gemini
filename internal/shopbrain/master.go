@@ -55,6 +55,13 @@ func shopFilter(shopID string) bson.M {
 	return f
 }
 
+func LoadBookingAccounts(ctx context.Context, shopID string) ([]Account, error) {
+	var accounts []Account
+	_, err := findAll(ctx, "chartofaccounts", shopFilter(shopID),
+		proj("accountcode", "accountname", "consolidateaccountcode", "ismainaccount"), &accounts)
+	return accounts, err
+}
+
 // pickName returns the Thai name, else the first non-deleted one.
 func pickName(names []rawName) string {
 	for _, n := range names {

@@ -12,7 +12,7 @@ func TestKnowledgeCorsMethods(t *testing.T) {
 }
 
 func TestBookingCorsMethods(t *testing.T) {
-	if got := corsMethods("/billscan/api/v1/booking/jobs/abc/grouping"); got != "POST, GET, PUT, OPTIONS" {
+	if got := corsMethods("/billscan/api/v1/booking/jobs/abc/grouping"); got != "POST, GET, PUT, PATCH, OPTIONS" {
 		t.Fatalf("booking methods = %q", got)
 	}
 }

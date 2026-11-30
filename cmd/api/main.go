@@ -25,7 +25,7 @@ func corsMethods(path string) string {
 		return "POST, GET, PUT, DELETE, OPTIONS"
 	}
 	if strings.HasPrefix(path, "/billscan/api/v1/booking/") {
-		return "POST, GET, PUT, OPTIONS"
+		return "POST, GET, PUT, PATCH, OPTIONS"
 	}
 	return "POST, GET, OPTIONS"
 }

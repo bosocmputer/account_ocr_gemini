@@ -142,27 +142,35 @@ type cachedUsername struct {
 	at   time.Time
 }
 
-// username uses the owner request's original token. The returned identity is
-// only audit metadata, never a substitute for Verify.
 func (v *OwnerVerifier) username(ctx context.Context, token string) string {
+	name, err := v.AuditUsername(ctx, token)
+	if err != nil {
+		return "unknown"
+	}
+	return name
+}
+
+// AuditUsername resolves the actor for an already authorized request.
+func (v *OwnerVerifier) AuditUsername(ctx context.Context, token string) (string, error) {
+	unavailable := errors.New("main API profile unavailable")
 	key := sha256.Sum256([]byte(token))
 	v.mu.Lock()
 	cached, ok := v.usernames[key]
 	v.mu.Unlock()
 	if ok && time.Since(cached.at) < v.TTL {
-		return cached.name
+		return cached.name, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(v.BaseURL, "/")+"/profile", nil)
 	if err != nil {
-		return "unknown"
+		return "", unavailable
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	resp, err := v.Client.Do(req)
 	if err != nil {
-		return "unknown"
+		return "", unavailable
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -172,14 +180,17 @@ func (v *OwnerVerifier) username(ctx context.Context, token string) string {
 		} `json:"data"`
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&body) != nil || !body.Success || strings.TrimSpace(body.Data.Username) == "" {
-		return "unknown"
+		return "", unavailable
 	}
 	name := strings.TrimSpace(body.Data.Username)
+	if len(name) > 256 {
+		return "", unavailable
+	}
 	v.mu.Lock()
 	if v.usernames == nil {
 		v.usernames = map[[32]byte]cachedUsername{}
 	}
 	v.usernames[key] = cachedUsername{name: name, at: time.Now()}
 	v.mu.Unlock()
-	return name
+	return name, nil
 }

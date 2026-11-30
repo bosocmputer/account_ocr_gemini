@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/gin-gonic/gin"
 )
 
@@ -23,9 +24,11 @@ var (
 type ResolveSources func(context.Context, string, []string) (map[string]Source, error)
 
 type Handlers struct {
-	Store     *Store
-	Authorize func(context.Context, string, string) error
-	Resolve   ResolveSources
+	Store          *Store
+	Authorize      func(context.Context, string, string) error
+	Resolve        ResolveSources
+	ReviewActor    func(context.Context, string) (string, error)
+	ReviewAccounts func(context.Context, string) ([]shopbrain.Account, error)
 }
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
@@ -36,6 +39,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.GET("/jobs/:id/evidence", h.evidence)
 	routes.GET("/jobs/:id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
+	if h.ReviewActor != nil && h.ReviewAccounts != nil {
+		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
+	}
 	routes.GET("/batches/:id", h.batch)
 }
 
@@ -206,37 +212,9 @@ func (h Handlers) draft(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	documentID := c.Param("document_id")
-	draftID := job.DraftID
-	if job.Grouping != nil && documentID != "" {
-		draftID = ""
-		for _, document := range job.Grouping.Documents {
-			if document.ID == documentID {
-				draftID = document.DraftID
-				break
-			}
-		}
-		if draftID == "" {
-			writeError(c, ErrNotFound)
-			return
-		}
-	}
-	if draftID == "" {
-		c.JSON(http.StatusConflict, gin.H{"error": "draft_pending"})
-		return
-	}
-	draft, err := h.Store.GetDraft(ctx, shopID, draftID)
-	if errors.Is(err, ErrNotFound) && job.Grouping != nil && documentID != "" {
-		c.JSON(http.StatusConflict, gin.H{"error": "draft_pending"})
-		return
-	}
+	draft, err := h.Store.documentDraft(ctx, job, c.Param("document_id"))
 	if err != nil {
 		writeError(c, err)
-		return
-	}
-	if draft.Source != job.Source || draft.EvidenceID != job.EvidenceID ||
-		(documentID != "" && documentID != draft.DocumentID) {
-		writeError(c, ErrNotFound)
 		return
 	}
 	c.JSON(http.StatusOK, draft)
@@ -350,6 +328,12 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusConflict, "submission_conflict"
 	case errors.Is(err, ErrVersionConflict):
 		code, message = http.StatusConflict, "version_conflict"
+	case errors.Is(err, ErrDraftPending):
+		code, message = http.StatusConflict, "draft_pending"
+	case errors.Is(err, ErrSourceChanged):
+		code, message = http.StatusConflict, "source_changed"
+	case errors.Is(err, ErrReviewLines):
+		code, message = http.StatusUnprocessableEntity, "invalid_review_lines"
 	}
 	c.JSON(code, gin.H{"error": message})
 }

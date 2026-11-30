@@ -150,6 +150,17 @@ type Account struct {
 	Group                  string `bson:"accountgroup" json:"group"`
 	Level                  int    `bson:"accountlevel" json:"level"`
 	ConsolidateAccountCode string `bson:"consolidateaccountcode" json:"consolidateaccountcode"`
+	IsMain                 *bool  `bson:"ismainaccount" json:"-"`
+}
+
+func (a Account) AllowsPosting() bool {
+	if a.Code == "" {
+		return false
+	}
+	if a.IsMain != nil {
+		return !*a.IsMain
+	}
+	return a.Code != a.ConsolidateAccountCode
 }
 
 type CodeName struct {
