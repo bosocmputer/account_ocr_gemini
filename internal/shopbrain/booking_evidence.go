@@ -214,10 +214,7 @@ func (b *Brain) applyBookingHistory(answer *BookingAdvice, bill BookingBill, way
 func bookingReferences(entries []entry) []BookingReference {
 	refs := make([]BookingReference, 0, min(5, len(entries)))
 	for _, e := range entries[:min(5, len(entries))] {
-		version := e.j.UpdatedAt
-		if version.IsZero() {
-			version = e.when
-		}
+		version := journalVersionAt(e.j.UpdatedAt, e.j.CreatedAt, e.j.DocDate)
 		refs = append(refs, BookingReference{
 			ID: e.j.GuidFixed, Number: e.j.DocNo, Date: dateText(e.j.DocDate), Source: e.src, VersionAt: version,
 		})

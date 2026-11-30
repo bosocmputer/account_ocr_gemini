@@ -13,6 +13,7 @@ import (
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 var (
@@ -25,12 +26,13 @@ var (
 type ResolveSources func(context.Context, string, []string) (map[string]Source, error)
 
 type Handlers struct {
-	Store          *Store
-	Authorize      func(context.Context, string, string) error
-	Resolve        ResolveSources
-	ReviewActor    func(context.Context, string) (string, error)
-	ReviewAccounts func(context.Context, string) ([]shopbrain.Account, error)
-	Ledger         func(context.Context, string, string) ([]LedgerJournal, error)
+	Store             *Store
+	Authorize         func(context.Context, string, string) error
+	Resolve           ResolveSources
+	ReviewActor       func(context.Context, string) (string, error)
+	ReviewAccounts    func(context.Context, string) ([]shopbrain.Account, error)
+	Ledger            func(context.Context, string, string) ([]LedgerJournal, error)
+	OnLedgerConfirmed func(shopID string)
 }
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
@@ -107,6 +109,7 @@ func readBookingRequest(c *gin.Context, target any) bool {
 }
 
 func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[string]Outcome, retry bool) error {
+	origin := JobOrigin{BatchID: batch.ID, RequestID: uuid.NewString()}
 	pending := make([]string, 0, len(batch.Groups))
 	for _, group := range batch.Groups {
 		if outcome, ok := known[group.GroupID]; !ok || (retry && outcome.ErrorCode == "source_not_ready") {
@@ -129,7 +132,7 @@ func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[stri
 		case group.Version != "" && group.Version != strings.ToLower(source.Version):
 			outcome.ErrorCode = "source_changed"
 		default:
-			job, err := h.Store.Submit(ctx, source, time.Now())
+			job, err := h.Store.submit(ctx, source, time.Now(), &origin)
 			if err != nil {
 				return err
 			}
@@ -138,6 +141,7 @@ func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[stri
 		if err := h.Store.recordOutcome(ctx, batch, outcome); err != nil {
 			return err
 		}
+		h.Store.logIntake(ctx, origin, outcome)
 	}
 	return nil
 }

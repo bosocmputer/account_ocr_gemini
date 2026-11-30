@@ -32,6 +32,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		t.Fatalf("create draft: %t %v", ran, err)
 	}
 	ledger := s.jobs.Database().Collection("fixture_canonical_journals")
+	refreshes := 0
 	newRouter := func() *gin.Engine {
 		router := gin.New()
 		Handlers{
@@ -51,6 +52,12 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 				return nil, nil
 			},
 			Ledger: NewJournalReader(ledger).FindByNumber,
+			OnLedgerConfirmed: func(shop string) {
+				if shop != "shop-a" {
+					t.Errorf("invalidated another shop: %s", shop)
+				}
+				refreshes++
+			},
 		}.Register(router.Group("/billscan/api/v1/booking"))
 		return router
 	}
@@ -103,6 +110,11 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if rec := requestBooking(router, "POST", path+"/confirmations", "shop-a", confirmation); rec.Code != http.StatusAccepted {
 		t.Fatalf("missing ledger should remain unconfirmed: %d %s", rec.Code, rec.Body)
 	}
+	waiting, err := s.JournalApprovals(ctx, "shop-a")
+	key := shopbrain.JournalLink{DocNo: journal.DocNo, GroupID: job.Source.GroupID}
+	if mark, found := waiting[key]; err != nil || !found || len(waiting) != 1 || mark.JournalID != "" {
+		t.Fatalf("incomplete attempt not fenced from learning: %+v, %v", waiting, err)
+	}
 	if rec := requestBooking(router, "POST", path+"/confirmations", "shop-b", confirmation); rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-shop confirmation: %d %s", rec.Code, rec.Body)
 	}
@@ -128,6 +140,9 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if mismatch.Code != http.StatusConflict || !strings.Contains(mismatch.Body.String(), "ledger_mismatch") {
 		t.Fatalf("mismatching VAT was confirmed: %d %s", mismatch.Code, mismatch.Body)
 	}
+	if refreshes != 0 {
+		t.Fatal("an unmatched journal triggered learning")
+	}
 	reopened, err := s.Get(ctx, "shop-a", job.ID)
 	if err != nil || reopened.saveFor(draft.DocumentID) == nil || reopened.saveFor(draft.DocumentID).State != SaveReview || reopened.Events[len(reopened.Events)-1].Reason != "ledger_mismatch" {
 		t.Fatalf("mismatch was not checkpointed: %+v %v", reopened, err)
@@ -145,6 +160,9 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if count, err := ledger.CountDocuments(ctx, bson.M{"shopid": "shop-a"}); err != nil || count != 1 {
 		t.Fatalf("number of actual GL records: %d, %v", count, err)
 	}
+	if marks, err := s.JournalApprovals(ctx, "shop-a"); err != nil || marks[key].JournalID != journal.ID || !marks[key].VersionAt.Equal(*confirmed.JournalVersionAt) {
+		t.Fatalf("verified entry still fenced: %+v, %v", marks, err)
+	}
 	// A group can be opened again after its source changes. Recovery still
 	// finds the previously reserved attempt from the old source version.
 	if _, err := s.Submit(ctx, Source{ShopID: "shop-a", GroupID: job.Source.GroupID, Version: strings.Repeat("b", 64)}, time.Now()); err != nil {
@@ -159,6 +177,9 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	}
 	if rec := requestBooking(router, "POST", path+"/actions", "shop-a", request); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "confirmed") {
 		t.Fatalf("same save intent was reopened: %d %s", rec.Code, rec.Body)
+	}
+	if rec := requestBooking(router, "POST", path+"/confirmations", "shop-a", confirmation); rec.Code != http.StatusOK || refreshes != 1 {
+		t.Fatalf("ledger verification did not invalidate exactly once: %d, %d", rec.Code, refreshes)
 	}
 }
 

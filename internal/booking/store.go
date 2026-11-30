@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 type Store struct {
 	jobs    *mongo.Collection
 	batches *mongo.Collection
+	Logger  *slog.Logger
 }
 
 func NewStore(db *mongo.Database) *Store {
@@ -49,6 +51,10 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 }
 
 func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, error) {
+	return s.submit(ctx, source, now, nil)
+}
+
+func (s *Store) submit(ctx context.Context, source Source, now time.Time, origin *JobOrigin) (Job, error) {
 	if !source.valid() {
 		return Job{}, ErrInput
 	}
@@ -56,7 +62,7 @@ func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, 
 	source.Version = strings.ToLower(source.Version)
 	filter := sourceScope(source)
 	queued := Job{
-		ID: uuid.NewString(), Source: source, Status: StatusQueued, Stage: StageEvidence,
+		ID: uuid.NewString(), Source: source, Status: StatusQueued, Stage: StageEvidence, Origin: origin,
 		Revision: 1, CreatedAt: now, UpdatedAt: now, NextAttemptAt: &now,
 		Events: []Event{{Sequence: 1, Stage: StageEvidence, Status: StatusQueued, At: now}},
 	}
@@ -67,6 +73,9 @@ func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, 
 		// Another caller may have inserted the same source between the
 		// upsert's search and insert. Always return that persisted job.
 		err = s.jobs.FindOne(ctx, filter).Decode(&actual)
+	}
+	if err == nil && actual.ID == queued.ID {
+		s.logJobEvent(ctx, actual, queued.Events[0])
 	}
 	return actual, mapNotFound(err)
 }
@@ -138,6 +147,13 @@ func (s *Store) claim(ctx context.Context, shopID string, stage Stage, now time.
 		var claimed Job
 		err := s.jobs.FindOneAndUpdate(ctx, filter, update,
 			options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&claimed)
+		if err == nil {
+			var extra []slog.Attr
+			if job.NextAttemptAt != nil {
+				extra = append(extra, slog.Int64("queue_ms", max(0, now.Sub(*job.NextAttemptAt).Milliseconds())))
+			}
+			s.logJobEvent(ctx, claimed, event, extra...)
+		}
 		if !errors.Is(err, mongo.ErrNoDocuments) {
 			return Lease{Job: claimed}, err
 		}
@@ -197,13 +213,14 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 	filter["revision"] = job.Revision
 	filter["lease_until"] = bson.M{"$gt": now}
 	set["updated_at"] = now
+	event := Event{
+		Sequence: job.Revision + 1, Stage: job.Stage, Status: status,
+		Attempt: job.Attempt, At: now, Reason: reason, ResultID: resultID,
+	}
 	update := bson.M{
-		"$set": set,
-		"$inc": bson.M{"revision": 1},
-		"$push": bson.M{"events": Event{
-			Sequence: job.Revision + 1, Stage: job.Stage, Status: status,
-			Attempt: job.Attempt, At: now, Reason: reason, ResultID: resultID,
-		}},
+		"$set":  set,
+		"$inc":  bson.M{"revision": 1},
+		"$push": bson.M{"events": event},
 	}
 	if len(unset) != 0 {
 		update["$unset"] = unset
@@ -211,6 +228,13 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 	result, err := s.jobs.UpdateOne(ctx, filter, update)
 	if err == nil && result.MatchedCount == 0 {
 		return ErrLeaseLost
+	}
+	if err == nil {
+		extra := []slog.Attr{slog.Int64("stage_ms", max(0, now.Sub(job.UpdatedAt).Milliseconds()))}
+		if job.Stage == StageDraft && status == StatusCompleted {
+			extra = append(extra, slog.Int64("time_to_draft_ms", max(0, now.Sub(job.CreatedAt).Milliseconds())))
+		}
+		s.logJobEvent(ctx, job, event, extra...)
 	}
 	return err
 }

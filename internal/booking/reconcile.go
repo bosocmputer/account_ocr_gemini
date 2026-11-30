@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
@@ -52,6 +53,34 @@ func (j Job) saveFor(documentID string) *SaveAttempt {
 type groupSave struct {
 	JobID string      `json:"job_id"`
 	Save  SaveAttempt `json:"save"`
+}
+
+func (s *Store) JournalApprovals(ctx context.Context, shopID string) (map[shopbrain.JournalLink]shopbrain.JournalApproval, error) {
+	filter := bson.M{"shopid": shopID, "save_attempts.docno": bson.M{"$exists": true}}
+	cursor, err := s.jobs.Find(ctx, filter, options.Find().SetProjection(bson.M{
+		"_id": 0, "group_id": 1, "save_attempts.docno": 1, "save_attempts.state": 1,
+		"save_attempts.journal_id": 1, "save_attempts.journal_version_at": 1,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+	approvals := make(map[shopbrain.JournalLink]shopbrain.JournalApproval)
+	for cursor.Next(ctx) {
+		var job Job
+		if err := cursor.Decode(&job); err != nil {
+			return nil, err
+		}
+		for _, attempt := range job.SaveAttempts {
+			key := shopbrain.JournalLink{DocNo: attempt.DocNo, GroupID: job.Source.GroupID}
+			value := shopbrain.JournalApproval{}
+			if attempt.State == SaveConfirmed && attempt.JournalVersionAt != nil {
+				value = shopbrain.JournalApproval{JournalID: attempt.JournalID, VersionAt: *attempt.JournalVersionAt}
+			}
+			approvals[key] = value
+		}
+	}
+	return approvals, cursor.Err()
 }
 
 func (h Handlers) groupSaves(c *gin.Context) {
@@ -106,12 +135,13 @@ func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt S
 		}
 		filter := jobScope(job.Source.ShopID, job.ID)
 		filter["revision"] = job.Revision
+		event := saveEvent(job, attempt, "save_reserved", attempt.Actor, attempt.StartedAt)
 		result, err := s.jobs.UpdateOne(ctx, filter, bson.M{
 			"$set": bson.M{"updated_at": attempt.StartedAt},
 			"$inc": bson.M{"revision": 1},
 			"$push": bson.M{
 				"save_attempts": attempt,
-				"events":        saveEvent(job, attempt, "save_reserved", attempt.Actor, attempt.StartedAt),
+				"events":        event,
 			},
 		})
 		if mongo.IsDuplicateKeyError(err) {
@@ -121,6 +151,7 @@ func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt S
 			return SaveAttempt{}, false, err
 		}
 		if result.MatchedCount == 1 {
+			s.logJobEvent(ctx, job, event)
 			return attempt, true, nil
 		}
 		job, err = s.Get(ctx, initial.Source.ShopID, initial.ID)
@@ -139,35 +170,37 @@ func saveEvent(job Job, attempt SaveAttempt, reason, actor string, now time.Time
 	}
 }
 
-func (s *Store) recordSaveCheck(ctx context.Context, job Job, checked SaveAttempt, reason, actor string, now time.Time) (SaveAttempt, error) {
+func (s *Store) recordSaveCheck(ctx context.Context, job Job, checked SaveAttempt, reason, actor string, now time.Time) (SaveAttempt, bool, error) {
 	for range 8 {
 		current := job.saveFor(checked.DocumentID)
 		if current == nil || current.ID != checked.ID {
-			return SaveAttempt{}, ErrNotFound
+			return SaveAttempt{}, false, ErrNotFound
 		}
 		if current.State == SaveConfirmed || current.State == checked.State {
-			return *current, nil
+			return *current, false, nil
 		}
 		filter := jobScope(job.Source.ShopID, job.ID)
 		filter["revision"] = job.Revision
 		filter["save_attempts.save_attempt_id"] = checked.ID
+		event := saveEvent(job, checked, reason, actor, now)
 		result, err := s.jobs.UpdateOne(ctx, filter, bson.M{
 			"$set":  bson.M{"save_attempts.$": checked, "updated_at": now},
 			"$inc":  bson.M{"revision": 1},
-			"$push": bson.M{"events": saveEvent(job, checked, reason, actor, now)},
+			"$push": bson.M{"events": event},
 		})
 		if err != nil {
-			return SaveAttempt{}, err
+			return SaveAttempt{}, false, err
 		}
 		if result.MatchedCount == 1 {
-			return checked, nil
+			s.logJobEvent(ctx, job, event)
+			return checked, true, nil
 		}
 		job, err = s.Get(ctx, job.Source.ShopID, job.ID)
 		if err != nil {
-			return SaveAttempt{}, err
+			return SaveAttempt{}, false, err
 		}
 	}
-	return SaveAttempt{}, ErrContention
+	return SaveAttempt{}, false, ErrContention
 }
 
 func journalMatchesDraft(journal LedgerJournal, draft Draft) bool {
@@ -357,7 +390,7 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 		writeError(c, err)
 		return
 	}
-	checked, err := h.Store.recordSaveCheck(ctx, job, *attempt, reason, actor, time.Now().UTC())
+	checked, changed, err := h.Store.recordSaveCheck(ctx, job, *attempt, reason, actor, time.Now().UTC())
 	if err != nil {
 		writeError(c, err)
 		return
@@ -365,6 +398,9 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 	if checked.State == SaveReview {
 		writeError(c, ErrLedgerMismatch)
 		return
+	}
+	if changed && checked.State == SaveConfirmed && h.OnLedgerConfirmed != nil {
+		h.OnLedgerConfirmed(shopID)
 	}
 	c.JSON(http.StatusOK, checked)
 }

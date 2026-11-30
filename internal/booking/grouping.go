@@ -72,6 +72,9 @@ func (s *Store) SetGrouping(ctx context.Context, shopID, jobID string, expected 
 	}
 	var current Job
 	err = s.jobs.FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&current)
+	if err == nil {
+		s.logJobEvent(ctx, current, current.Events[len(current.Events)-1])
+	}
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		current, err = s.Get(ctx, shopID, jobID)
 		if err == nil && current.Grouping != nil && sameDocuments(current.Grouping.Documents, documents) {

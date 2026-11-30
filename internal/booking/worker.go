@@ -57,7 +57,7 @@ func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage) (bool
 		return true, w.store.park(ctx, lease, "attempt_limit", w.now())
 	}
 
-	workCtx, cancel := context.WithTimeout(ctx, stageTimeout)
+	workCtx, cancel := context.WithTimeout(context.WithValue(ctx, workerJobKey{}, lease.Job), stageTimeout)
 	defer cancel()
 	resultID, stageErr := w.process(workCtx, lease.Job)
 	now := w.now()

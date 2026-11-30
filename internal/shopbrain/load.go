@@ -2,10 +2,16 @@ package shopbrain
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/bosocmputer/account_ocr_gemini/configs"
 	"github.com/bosocmputer/account_ocr_gemini/internal/storage"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 var journalProj = proj(
@@ -21,14 +27,43 @@ var journalProj = proj(
 
 var groupProj = proj("guidfixed", "status", "imagereferences.imageuri", "imagereferences.documentimageguid", "imagereferences.name")
 
+type JournalLink struct {
+	DocNo   string
+	GroupID string
+}
+
+type JournalApproval struct {
+	JournalID string
+	VersionAt time.Time
+}
+
+// JournalApprovals returns the status of entries sent through the booking
+// workflow. An empty journal ID means posting has not yet been verified.
+type JournalApprovals func(context.Context, string) (map[JournalLink]JournalApproval, error)
+
+func canLearnJournal(approvals map[JournalLink]JournalApproval, link JournalLink, journalID string, version time.Time) bool {
+	approval, tracked := approvals[link]
+	return !tracked || (approval.JournalID != "" && approval.JournalID == journalID && !version.Before(approval.VersionAt))
+}
+
+func journalApprovals(ctx context.Context, shopID string, read JournalApprovals) (map[JournalLink]JournalApproval, error) {
+	if read == nil {
+		return nil, nil
+	}
+	return read(ctx, shopID)
+}
+
 // LoadJournals reads the shop's live (not deleted) journals and its image
 // groups with two find({shopid}) queries; the join happens in memory.
 func LoadJournals(ctx context.Context, shopID string) ([]Journal, map[string]ImageGroup, int, error) {
+	return loadJournals(ctx, shopID, nil)
+}
+
+func loadJournals(ctx context.Context, shopID string, read JournalApprovals) ([]Journal, map[string]ImageGroup, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	var journals []Journal
-	errs, err := findAll(ctx, storage.JournalsCollectionName, shopFilter(shopID), journalProj, &journals)
+	journals, errs, err := readCanonicalJournals(ctx, storage.GetMongoDB().Collection(storage.JournalsCollectionName), shopID, read)
 	if err != nil {
 		return nil, nil, errs, err
 	}
@@ -48,4 +83,91 @@ func LoadJournals(ctx context.Context, shopID string) ([]Journal, map[string]Ima
 		byGuid[g.GuidFixed] = g
 	}
 	return journals, byGuid, errs, nil
+}
+
+func readCanonicalJournals(ctx context.Context, ledger *mongo.Collection, shopID string, read JournalApprovals) ([]Journal, int, error) {
+	var journals []Journal
+	errs, err := findAllIn(ctx, ledger, shopFilter(shopID), journalProj, &journals)
+	if err != nil {
+		return nil, errs, err
+	}
+	approvals, err := journalApprovals(ctx, shopID, read)
+	if err != nil {
+		return nil, errs, err
+	}
+	// Read workflow state after the ledger snapshot. The reservation predates
+	// the GL write, and confirming a newer version cannot validate an older row.
+	journals = slices.DeleteFunc(journals, func(j Journal) bool {
+		return !canLearnJournal(approvals, JournalLink{j.DocNo, j.DocumentRef}, j.GuidFixed, journalVersionAt(j.UpdatedAt, j.CreatedAt, j.DocDate))
+	})
+	return journals, errs, nil
+}
+
+// LoadLedgerRevision reads only posting identities and timestamps. Deletions
+// change the active set, including when a row is deleted without an update.
+func LoadLedgerRevision(ctx context.Context, shopID string, read JournalApprovals) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return readJournalRevision(ctx, storage.GetMongoDB().Collection(storage.JournalsCollectionName), shopID, read)
+}
+
+func readJournalRevision(ctx context.Context, ledger *mongo.Collection, shopID string, read JournalApprovals) (string, error) {
+	var rows []struct {
+		ID        string    `bson:"guidfixed"`
+		DocNo     string    `bson:"docno"`
+		GroupID   string    `bson:"documentref"`
+		DocDate   time.Time `bson:"docdate"`
+		CreatedAt time.Time `bson:"createdat"`
+		UpdatedAt time.Time `bson:"updatedat"`
+	}
+	skipped, err := findAllIn(ctx, ledger, shopFilter(shopID), proj("guidfixed", "docno", "documentref", "docdate", "createdat", "updatedat"), &rows)
+	if err != nil {
+		return "", err
+	}
+	approvals, err := journalApprovals(ctx, shopID, read)
+	if err != nil {
+		return "", err
+	}
+	type version struct {
+		ID string
+		At int64
+	}
+	versions := make([]version, 0, len(rows))
+	for _, row := range rows {
+		at := journalVersionAt(row.UpdatedAt, row.CreatedAt, row.DocDate)
+		if canLearnJournal(approvals, JournalLink{row.DocNo, row.GroupID}, row.ID, at) {
+			versions = append(versions, version{ID: row.ID, At: at.UnixMilli()})
+		}
+	}
+	slices.SortFunc(versions, func(a, b version) int {
+		if a.ID != b.ID {
+			return strings.Compare(a.ID, b.ID)
+		}
+		switch {
+		case a.At < b.At:
+			return -1
+		case a.At > b.At:
+			return 1
+		default:
+			return 0
+		}
+	})
+	hash := sha256.New()
+	if err := json.NewEncoder(hash).Encode(struct {
+		Rows    []version
+		Skipped int
+	}{versions, skipped}); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func journalVersionAt(updated, created, docDate time.Time) time.Time {
+	if !updated.IsZero() {
+		return updated
+	}
+	if !created.IsZero() {
+		return created
+	}
+	return docDate
 }

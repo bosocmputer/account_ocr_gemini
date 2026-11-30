@@ -177,6 +177,7 @@ func (r EvidenceReader) readFile(ctx context.Context, source Source, file BlobPa
 		_, err := r.Store.GetPage(ctx, source.ShopID, id)
 		switch {
 		case err == nil:
+			r.Store.logPageUsage(ctx, true, ExtractedPage{})
 			ref.ReadID = id
 		case errors.Is(err, ErrNotFound):
 			if *remaining == 0 {
@@ -201,6 +202,7 @@ func (r EvidenceReader) readFile(ctx context.Context, source Source, file BlobPa
 				refs = append(refs, issues...)
 				continue
 			}
+			r.Store.logPageUsage(ctx, false, read)
 			if !read.valid() {
 				return nil, &ProcessingError{Code: "provider_invalid_output", Retryable: true}
 			}

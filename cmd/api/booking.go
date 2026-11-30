@@ -51,6 +51,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		_ = client.Disconnect(shutdown)
 	}
 	store := booking.NewStore(client.Database(configs.BRAIN_MONGO_DB))
+	store.Logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := store.EnsureIndexes(setup); err != nil {
 		stop()
 		disconnect()
@@ -83,10 +84,17 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 			return b.AdviseBooking(bill, items), nil
 		},
 	}
+	brain.LedgerRevision = func(ctx context.Context, shopID string) (string, error) {
+		return shopbrain.LoadLedgerRevision(ctx, shopID, store.JournalApprovals)
+	}
+	brain.Load = func(ctx context.Context, shopID string) (*shopbrain.Brain, error) {
+		return shopbrain.LoadFromMongoWithApprovals(ctx, shopID, store.JournalApprovals)
+	}
 	booking.Handlers{
 		Store: store, Resolve: catalog.Resolve,
 		ReviewActor: verifier.AuditUsername, ReviewAccounts: shopbrain.LoadBookingAccounts,
-		Ledger: booking.NewJournalReader(storage.GetMongoDB().Collection(storage.JournalsCollectionName)).FindByNumber,
+		Ledger:            booking.NewJournalReader(storage.GetMongoDB().Collection(storage.JournalsCollectionName)).FindByNumber,
+		OnLedgerConfirmed: brain.InvalidateShop,
 		Authorize: func(ctx context.Context, token, shopID string) error {
 			err := verifier.Verify(ctx, token, shopID)
 			switch {

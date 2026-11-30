@@ -9,6 +9,7 @@ import (
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/storage"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
@@ -31,9 +32,13 @@ func proj(fields ...string) bson.M {
 // findAll decodes each document on its own so one malformed row is counted
 // and skipped instead of failing the whole load.
 func findAll[T any](ctx context.Context, coll string, filter bson.M, projection bson.M, out *[]T) (decodeErrors int, err error) {
-	cur, err := storage.GetMongoDB().Collection(coll).Find(ctx, filter, options.Find().SetProjection(projection))
+	return findAllIn(ctx, storage.GetMongoDB().Collection(coll), filter, projection, out)
+}
+
+func findAllIn[T any](ctx context.Context, coll *mongo.Collection, filter bson.M, projection bson.M, out *[]T) (decodeErrors int, err error) {
+	cur, err := coll.Find(ctx, filter, options.Find().SetProjection(projection))
 	if err != nil {
-		return 0, fmt.Errorf("query %s: %w", coll, err)
+		return 0, fmt.Errorf("query %s: %w", coll.Name(), err)
 	}
 	defer cur.Close(ctx)
 	for cur.Next(ctx) {

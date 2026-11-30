@@ -125,20 +125,22 @@ func (s *Store) publishReview(ctx context.Context, job Job, draft Draft, lines [
 	for range 8 {
 		filter := jobScope(job.Source.ShopID, job.ID)
 		filter["revision"] = job.Revision
+		event := Event{
+			Sequence: job.Revision + 1, Stage: job.Stage, Status: job.Status, Attempt: job.Attempt,
+			At: review.At, Reason: "draft_reviewed", ResultID: review.ID,
+			DocumentID: draft.DocumentID, DraftVersion: review.Version, Actor: review.Actor,
+		}
 		result, err := s.jobs.UpdateOne(ctx, filter, bson.M{
-			"$set": bson.M{"review_heads." + draft.ID: review.ID, "updated_at": review.At},
-			"$inc": bson.M{"revision": 1},
-			"$push": bson.M{"events": Event{
-				Sequence: job.Revision + 1, Stage: job.Stage, Status: job.Status, Attempt: job.Attempt,
-				At: review.At, Reason: "draft_reviewed", ResultID: review.ID,
-				DocumentID: draft.DocumentID, DraftVersion: review.Version, Actor: review.Actor,
-			}},
+			"$set":  bson.M{"review_heads." + draft.ID: review.ID, "updated_at": review.At},
+			"$inc":  bson.M{"revision": 1},
+			"$push": bson.M{"events": event},
 		})
 		if err != nil {
 			// The write may have succeeded even if its acknowledgement was lost.
 			return Draft{}, err
 		}
 		if result.MatchedCount == 1 {
+			s.logJobEvent(ctx, job, event)
 			draft.Review, draft.Version = &review, review.Version
 			return draft, nil
 		}

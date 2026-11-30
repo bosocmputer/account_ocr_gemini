@@ -96,7 +96,7 @@ func (m *memTokens) LogCall(_ context.Context, c MCPCall) error {
 func mcpTestServer(t *testing.T) (*httptest.Server, *memTokens, string) {
 	t.Helper()
 	m, js, g := fixture()
-	svc := &Service{TTL: time.Minute, cache: map[string]*Brain{},
+	svc := &Service{TTL: time.Minute,
 		Load: func(ctx context.Context, shopID string) (*Brain, error) {
 			return Build(m, js, g, 0, mechanicsOptions(day(10))), nil
 		}}
