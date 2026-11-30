@@ -46,6 +46,7 @@ type Draft struct {
 	VAT          TaxReview               `bson:"vat_review" json:"vat_review"`
 	WHT          TaxReview               `bson:"withholding_review" json:"withholding_review"`
 	Review       *DraftReview            `bson:"-" json:"review,omitempty"`
+	Save         *SaveAttempt            `bson:"-" json:"save,omitempty"`
 }
 
 type DraftService struct {

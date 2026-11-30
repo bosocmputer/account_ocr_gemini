@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
@@ -107,6 +106,7 @@ func (s *Store) documentDraft(ctx context.Context, job Job, documentID string) (
 		}
 		draft.Review, draft.Version = &review, review.Version
 	}
+	draft.Save = job.saveFor(draft.DocumentID)
 	return draft, nil
 }
 
@@ -145,6 +145,10 @@ func (s *Store) publishReview(ctx context.Context, job Job, draft Draft, lines [
 		job, err = s.Get(ctx, initial.Source.ShopID, initial.ID)
 		if err != nil {
 			return Draft{}, err
+		}
+		if job.saveFor(draft.DocumentID) != nil {
+			_, _ = s.reviewCollection().DeleteOne(ctx, bson.M{"_id": review.ID, "shopid": review.ShopID})
+			return Draft{}, ErrSaveLocked
 		}
 		if job.DraftID != initial.DraftID || groupingVersion(job) != groupingVersion(initial) ||
 			job.Status != initial.Status || job.ReviewHeads[draft.ID] != currentHead {
@@ -193,13 +197,12 @@ func (h Handlers) review(c *gin.Context) {
 		writeError(c, ErrVersionConflict)
 		return
 	}
-	sources, err := h.Resolve(ctx, req.ShopID, []string{job.Source.GroupID})
-	if err != nil {
-		writeError(c, err)
+	if draft.Save != nil {
+		writeError(c, ErrSaveLocked)
 		return
 	}
-	if sources[job.Source.GroupID] != job.Source {
-		writeError(c, ErrSourceChanged)
+	if err := h.checkCurrentSource(ctx, job.Source); err != nil {
+		writeError(c, err)
 		return
 	}
 	chart, err := h.ReviewAccounts(ctx, req.ShopID)
@@ -212,8 +215,7 @@ func (h Handlers) review(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	token, _ := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
-	actor, err := h.ReviewActor(ctx, strings.TrimSpace(token))
+	actor, err := h.actor(c)
 	if err != nil {
 		writeError(c, err)
 		return

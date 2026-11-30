@@ -1,0 +1,186 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+// LedgerJournal is the accounting projection of a journal. It is used for
+// comparing a save intent with the posted record, not for writing the ledger.
+type LedgerJournal struct {
+	ID          string       `bson:"guidfixed" json:"-"`
+	CreatedAt   time.Time    `bson:"createdat" json:"-"`
+	UpdatedAt   time.Time    `bson:"updatedat" json:"-"`
+	DocNo       string       `bson:"docno" json:"docno"`
+	DocumentRef string       `bson:"documentref" json:"documentref"`
+	DocDate     time.Time    `bson:"docdate" json:"docdate"`
+	BookCode    string       `bson:"bookcode" json:"bookcode"`
+	BranchCode  string       `bson:"branchcode" json:"branchcode"`
+	DocFormat   string       `bson:"docformat" json:"docformat"`
+	PartyType   int          `bson:"debtaccounttype" json:"debtaccounttype"`
+	Debtor      LedgerParty  `bson:"debtor" json:"debtor"`
+	Creditor    LedgerParty  `bson:"creditor" json:"creditor"`
+	Lines       []LedgerLine `bson:"journaldetail" json:"journaldetail"`
+	VAT         []LedgerVAT  `bson:"vats" json:"vats"`
+	WHT         []LedgerWHT  `bson:"taxes" json:"taxes"`
+}
+
+type LedgerParty struct {
+	Code string `bson:"code" json:"code"`
+}
+
+type LedgerLine struct {
+	Code   string  `bson:"accountcode" json:"accountcode"`
+	Debit  float64 `bson:"debitamount" json:"debitamount"`
+	Credit float64 `bson:"creditamount" json:"creditamount"`
+}
+
+type LedgerVAT struct {
+	Number     string    `bson:"vatdocno" json:"vatdocno"`
+	Date       time.Time `bson:"vatdate" json:"vatdate"`
+	Type       int       `bson:"vattype" json:"vattype"`
+	Mode       int       `bson:"vatmode" json:"vatmode"`
+	Period     int       `bson:"vatperiod" json:"vatperiod"`
+	Year       int       `bson:"vatyear" json:"vatyear"`
+	Base       float64   `bson:"vatbase" json:"vatbase"`
+	Rate       float64   `bson:"vatrate" json:"vatrate"`
+	Amount     float64   `bson:"vatamount" json:"vatamount"`
+	Exempt     float64   `bson:"exceptvat" json:"exceptvat"`
+	TaxID      string    `bson:"custtaxid" json:"custtaxid"`
+	BranchCode string    `bson:"branchcode" json:"branchcode"`
+	Submitted  bool      `bson:"vatsubmit" json:"vatsubmit"`
+}
+
+type LedgerWHT struct {
+	Number        string          `bson:"taxdocno" json:"taxdocno"`
+	Date          time.Time       `bson:"taxdate" json:"taxdate"`
+	Type          int             `bson:"taxtype" json:"taxtype"`
+	ConditionType int             `bson:"conditiontaxtype" json:"conditiontaxtype"`
+	CustomerType  int             `bson:"custtype" json:"custtype"`
+	TaxID         string          `bson:"custtaxid" json:"custtaxid"`
+	Submitted     bool            `bson:"taxsubmit" json:"taxsubmit"`
+	SubmitMonth   int             `bson:"taxsubmitmonth" json:"taxsubmitmonth"`
+	SubmitYear    int             `bson:"taxsubmityear" json:"taxsubmityear"`
+	Details       []LedgerWHTLine `bson:"details" json:"details"`
+}
+
+type LedgerWHTLine struct {
+	Base   float64 `bson:"taxbase" json:"taxbase"`
+	Rate   float64 `bson:"taxrate" json:"taxrate"`
+	Amount float64 `bson:"taxamount" json:"taxamount"`
+}
+
+type JournalReader struct {
+	journals *mongo.Collection
+}
+
+func NewJournalReader(journals *mongo.Collection) JournalReader {
+	return JournalReader{journals}
+}
+
+func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) ([]LedgerJournal, error) {
+	cursor, err := r.journals.Find(ctx,
+		bson.M{"shopid": shopID, "docno": docNo, "deletedat": nil},
+		options.Find().SetLimit(2).SetProjection(bson.M{
+			"_id": 0, "guidfixed": 1, "createdat": 1, "updatedat": 1,
+			"docno": 1, "documentref": 1, "docdate": 1, "bookcode": 1, "branchcode": 1, "docformat": 1,
+			"debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
+			"journaldetail.accountcode": 1, "journaldetail.debitamount": 1, "journaldetail.creditamount": 1,
+			"vats.vatdocno": 1, "vats.vatdate": 1, "vats.vattype": 1, "vats.vatmode": 1, "vats.vatperiod": 1,
+			"vats.vatyear": 1, "vats.vatbase": 1, "vats.vatrate": 1, "vats.vatamount": 1, "vats.exceptvat": 1,
+			"vats.custtaxid": 1, "vats.branchcode": 1, "vats.vatsubmit": 1,
+			"taxes.taxdocno": 1, "taxes.taxdate": 1, "taxes.taxtype": 1, "taxes.conditiontaxtype": 1, "taxes.custtype": 1,
+			"taxes.custtaxid": 1, "taxes.taxsubmit": 1, "taxes.taxsubmitmonth": 1, "taxes.taxsubmityear": 1,
+			"taxes.details.taxbase": 1, "taxes.details.taxrate": 1, "taxes.details.taxamount": 1,
+		}))
+	if err != nil {
+		return nil, err
+	}
+	var journals []LedgerJournal
+	err = cursor.All(ctx, &journals)
+	return journals, err
+}
+
+func ledgerDay(at time.Time) time.Time {
+	if at.IsZero() {
+		return at
+	}
+	year, month, day := at.In(time.FixedZone("ICT", 7*3600)).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+}
+
+func journalProof(journal LedgerJournal) (string, error) {
+	if journal.DocNo == "" || len(journal.DocNo) > 128 || strings.TrimSpace(journal.DocNo) != journal.DocNo ||
+		journal.DocDate.IsZero() || strings.TrimSpace(journal.BookCode) == "" {
+		return "", ErrInput
+	}
+	journal.DocDate = ledgerDay(journal.DocDate)
+	journal.Lines = slices.Clone(journal.Lines)
+	journal.VAT = slices.Clone(journal.VAT)
+	journal.WHT = slices.Clone(journal.WHT)
+	for i := range journal.VAT {
+		journal.VAT[i].Date = ledgerDay(journal.VAT[i].Date)
+	}
+	for i := range journal.WHT {
+		journal.WHT[i].Date = ledgerDay(journal.WHT[i].Date)
+		details, err := orderLedgerRows(journal.WHT[i].Details)
+		if err != nil {
+			return "", err
+		}
+		journal.WHT[i].Details = details
+	}
+	var err error
+	if journal.Lines, err = orderLedgerRows(journal.Lines); err != nil {
+		return "", err
+	}
+	if journal.VAT, err = orderLedgerRows(journal.VAT); err != nil {
+		return "", err
+	}
+	if journal.WHT, err = orderLedgerRows(journal.WHT); err != nil {
+		return "", err
+	}
+	content, err := json.Marshal(journal)
+	if err != nil {
+		return "", ErrInput
+	}
+	return evidenceKey("ledger-v1", string(content)), nil
+}
+
+func orderLedgerRows[T any](rows []T) ([]T, error) {
+	type keyedRow struct {
+		key string
+		row T
+	}
+	keyed := make([]keyedRow, len(rows))
+	for i, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return nil, ErrInput
+		}
+		keyed[i] = keyedRow{string(raw), row}
+	}
+	slices.SortStableFunc(keyed, func(a, b keyedRow) int { return strings.Compare(a.key, b.key) })
+	sorted := make([]T, len(rows))
+	for i, row := range keyed {
+		sorted[i] = row.row
+	}
+	return sorted, nil
+}
+
+func ledgerSatang(amount float64) (int64, bool) {
+	scaled := amount * 100
+	rounded := math.Round(scaled)
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || rounded < 0 || rounded > float64(maxExactSatang) ||
+		math.Abs(scaled-rounded) > 0.0001 {
+		return 0, false
+	}
+	return int64(rounded), true
+}

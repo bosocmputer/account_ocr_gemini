@@ -1,0 +1,348 @@
+package booking
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+)
+
+const (
+	SaveAwaiting  = "awaiting_confirmation"
+	SaveReview    = "requires_review"
+	SaveConfirmed = "confirmed"
+)
+
+var (
+	ErrLedgerMismatch = errors.New("posted journal does not match the save intent")
+	ErrLedgerExists   = errors.New("journal number already in use")
+	ErrSaveLocked     = errors.New("booking save already reserved")
+)
+
+type SaveAttempt struct {
+	ID               string     `bson:"save_attempt_id" json:"save_attempt_id"`
+	DocumentID       string     `bson:"document_id" json:"document_id"`
+	DraftID          string     `bson:"draft_id" json:"-"`
+	DraftVersion     int64      `bson:"draft_version" json:"draft_version"`
+	DocNo            string     `bson:"docno" json:"docno"`
+	Proof            string     `bson:"proof" json:"-"`
+	State            string     `bson:"state" json:"state"`
+	Actor            string     `bson:"actor" json:"actor"`
+	StartedAt        time.Time  `bson:"started_at" json:"started_at"`
+	JournalID        string     `bson:"journal_id,omitempty" json:"journal_id,omitempty"`
+	JournalVersionAt *time.Time `bson:"journal_version_at,omitempty" json:"journal_version_at,omitempty"`
+}
+
+func (j Job) saveFor(documentID string) *SaveAttempt {
+	for _, attempt := range j.SaveAttempts {
+		if attempt.DocumentID == documentID {
+			return &attempt
+		}
+	}
+	return nil
+}
+
+func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt SaveAttempt) (SaveAttempt, bool, error) {
+	initial := job
+	for range 8 {
+		if previous := job.saveFor(attempt.DocumentID); previous != nil {
+			if previous.Proof == attempt.Proof && previous.DraftVersion == attempt.DraftVersion && previous.DraftID == attempt.DraftID {
+				return *previous, false, nil
+			}
+			return SaveAttempt{}, false, ErrSaveLocked
+		}
+		for _, other := range job.SaveAttempts {
+			if other.DocNo == attempt.DocNo {
+				return SaveAttempt{}, false, ErrLedgerExists
+			}
+		}
+		if job.Status != StatusCompleted || job.DraftID != initial.DraftID || groupingVersion(job) != groupingVersion(initial) ||
+			job.ReviewHeads[draft.ID] != initial.ReviewHeads[draft.ID] {
+			return SaveAttempt{}, false, ErrVersionConflict
+		}
+		filter := jobScope(job.Source.ShopID, job.ID)
+		filter["revision"] = job.Revision
+		result, err := s.jobs.UpdateOne(ctx, filter, bson.M{
+			"$set": bson.M{"updated_at": attempt.StartedAt},
+			"$inc": bson.M{"revision": 1},
+			"$push": bson.M{
+				"save_attempts": attempt,
+				"events":        saveEvent(job, attempt, "save_reserved", attempt.Actor, attempt.StartedAt),
+			},
+		})
+		if mongo.IsDuplicateKeyError(err) {
+			return SaveAttempt{}, false, ErrLedgerExists
+		}
+		if err != nil {
+			return SaveAttempt{}, false, err
+		}
+		if result.MatchedCount == 1 {
+			return attempt, true, nil
+		}
+		job, err = s.Get(ctx, initial.Source.ShopID, initial.ID)
+		if err != nil {
+			return SaveAttempt{}, false, err
+		}
+	}
+	return SaveAttempt{}, false, ErrContention
+}
+
+func saveEvent(job Job, attempt SaveAttempt, reason, actor string, now time.Time) Event {
+	return Event{
+		Sequence: job.Revision + 1, Stage: job.Stage, Status: job.Status, Attempt: job.Attempt,
+		At: now, Reason: reason, ResultID: attempt.ID, DocumentID: attempt.DocumentID,
+		DraftVersion: attempt.DraftVersion, Actor: actor,
+	}
+}
+
+func (s *Store) recordSaveCheck(ctx context.Context, job Job, checked SaveAttempt, reason, actor string, now time.Time) (SaveAttempt, error) {
+	for range 8 {
+		current := job.saveFor(checked.DocumentID)
+		if current == nil || current.ID != checked.ID {
+			return SaveAttempt{}, ErrNotFound
+		}
+		if current.State == SaveConfirmed || current.State == checked.State {
+			return *current, nil
+		}
+		filter := jobScope(job.Source.ShopID, job.ID)
+		filter["revision"] = job.Revision
+		filter["save_attempts.save_attempt_id"] = checked.ID
+		result, err := s.jobs.UpdateOne(ctx, filter, bson.M{
+			"$set":  bson.M{"save_attempts.$": checked, "updated_at": now},
+			"$inc":  bson.M{"revision": 1},
+			"$push": bson.M{"events": saveEvent(job, checked, reason, actor, now)},
+		})
+		if err != nil {
+			return SaveAttempt{}, err
+		}
+		if result.MatchedCount == 1 {
+			return checked, nil
+		}
+		job, err = s.Get(ctx, job.Source.ShopID, job.ID)
+		if err != nil {
+			return SaveAttempt{}, err
+		}
+	}
+	return SaveAttempt{}, ErrContention
+}
+
+func journalMatchesDraft(journal LedgerJournal, draft Draft) bool {
+	approved := draft.Advice.Lines
+	if draft.Review != nil {
+		approved = draft.Review.Lines
+	}
+	if len(journal.Lines) != len(approved) || len(approved) < 2 || len(approved) > maxReviewLines {
+		return false
+	}
+	counts := make(map[reviewLine]int, len(approved))
+	for _, line := range approved {
+		counts[reviewLine{Code: line.Code, Side: line.Side, AmountSatang: line.AmountSatang}]++
+	}
+	for _, line := range journal.Lines {
+		debit, validDebit := ledgerSatang(line.Debit)
+		credit, validCredit := ledgerSatang(line.Credit)
+		if !validDebit || !validCredit || (debit > 0) == (credit > 0) {
+			return false
+		}
+		key := reviewLine{Code: line.Code, Side: "D", AmountSatang: debit}
+		if credit > 0 {
+			key.Side, key.AmountSatang = "C", credit
+		}
+		if counts[key] == 0 {
+			return false
+		}
+		counts[key]--
+	}
+	return true
+}
+
+type documentActionRequest struct {
+	ShopID          string         `json:"shopid"`
+	Action          string         `json:"action"`
+	ExpectedVersion int64          `json:"expected_version"`
+	Journal         *LedgerJournal `json:"journal,omitempty"`
+	SaveAttemptID   string         `json:"save_attempt_id,omitempty"`
+}
+
+func (h Handlers) documentAction(c *gin.Context) {
+	var req documentActionRequest
+	if !readBookingRequest(c, &req) || !h.allowed(c, req.ShopID) {
+		return
+	}
+	switch {
+	case req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
+		h.beginSave(c, req)
+	case req.Action == "request_reconciliation" && req.Journal == nil && identifier.MatchString(req.SaveAttemptID):
+		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "")
+	default:
+		writeError(c, ErrInput)
+	}
+}
+
+func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, req.ShopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	documentID := c.Param("document_id")
+	draft, err := h.Store.documentDraft(ctx, job, documentID)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if draft.Version != req.ExpectedVersion || job.Status != StatusCompleted || draft.State == DraftGrouping {
+		writeError(c, ErrVersionConflict)
+		return
+	}
+	proof, err := journalProof(*req.Journal)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if req.Journal.DocumentRef != job.Source.GroupID || !journalMatchesDraft(*req.Journal, draft) {
+		writeError(c, ErrLedgerMismatch)
+		return
+	}
+	if previous := job.saveFor(documentID); previous != nil {
+		if previous.Proof != proof || previous.DraftVersion != draft.Version {
+			writeError(c, ErrSaveLocked)
+			return
+		}
+		c.JSON(http.StatusOK, previous)
+		return
+	}
+	if err := h.checkCurrentSource(ctx, job.Source); err != nil {
+		writeError(c, err)
+		return
+	}
+	ledger, err := h.Ledger(ctx, req.ShopID, req.Journal.DocNo)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if len(ledger) != 0 {
+		writeError(c, ErrLedgerExists)
+		return
+	}
+	actor, err := h.actor(c)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	attempt, reserved, err := h.Store.reserveSave(ctx, job, draft, SaveAttempt{
+		ID: uuid.NewString(), DocumentID: documentID, DraftID: draft.ID, DraftVersion: draft.Version,
+		DocNo: req.Journal.DocNo, Proof: proof, State: SaveAwaiting, Actor: actor, StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if reserved {
+		c.JSON(http.StatusCreated, attempt)
+		return
+	}
+	c.JSON(http.StatusOK, attempt)
+}
+
+type confirmationRequest struct {
+	ShopID        string `json:"shopid"`
+	SaveAttemptID string `json:"save_attempt_id"`
+	JournalID     string `json:"journal_id,omitempty"`
+}
+
+func (h Handlers) confirmation(c *gin.Context) {
+	var req confirmationRequest
+	if !readBookingRequest(c, &req) || !h.allowed(c, req.ShopID) {
+		return
+	}
+	if !identifier.MatchString(req.SaveAttemptID) || (req.JournalID != "" && !identifier.MatchString(req.JournalID)) {
+		writeError(c, ErrInput)
+		return
+	}
+	h.reconcileSave(c, req.ShopID, req.SaveAttemptID, req.JournalID)
+}
+
+func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID string) {
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	attempt := job.saveFor(c.Param("document_id"))
+	if attempt == nil || attempt.ID != attemptID {
+		writeError(c, ErrNotFound)
+		return
+	}
+	if attempt.State == SaveConfirmed {
+		if journalID != "" && journalID != attempt.JournalID {
+			writeError(c, ErrLedgerMismatch)
+			return
+		}
+		c.JSON(http.StatusOK, attempt)
+		return
+	}
+	journals, err := h.Ledger(ctx, shopID, attempt.DocNo)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if len(journals) == 0 {
+		c.JSON(http.StatusAccepted, attempt)
+		return
+	}
+	ledger := journals[0]
+	proof, err := journalProof(ledger)
+	reason := "save_confirmed"
+	if len(journals) != 1 || err != nil || proof != attempt.Proof || !identifier.MatchString(ledger.ID) ||
+		(journalID != "" && ledger.ID != journalID) ||
+		(ledger.CreatedAt.IsZero() && ledger.UpdatedAt.IsZero()) {
+		attempt.State, reason = SaveReview, "ledger_mismatch"
+	} else {
+		versionAt := ledger.UpdatedAt
+		if versionAt.IsZero() {
+			versionAt = ledger.CreatedAt
+		}
+		versionAt = versionAt.UTC()
+		attempt.State, attempt.JournalID, attempt.JournalVersionAt = SaveConfirmed, ledger.ID, &versionAt
+	}
+	actor, err := h.actor(c)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	checked, err := h.Store.recordSaveCheck(ctx, job, *attempt, reason, actor, time.Now().UTC())
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if checked.State == SaveReview {
+		writeError(c, ErrLedgerMismatch)
+		return
+	}
+	c.JSON(http.StatusOK, checked)
+}
+
+func (h Handlers) actor(c *gin.Context) (string, error) {
+	token, _ := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+	return h.ReviewActor(c.Request.Context(), strings.TrimSpace(token))
+}
+
+func (h Handlers) checkCurrentSource(ctx context.Context, source Source) error {
+	sources, err := h.Resolve(ctx, source.ShopID, []string{source.GroupID})
+	if err != nil {
+		return err
+	}
+	if sources[source.GroupID] != source {
+		return ErrSourceChanged
+	}
+	return nil
+}

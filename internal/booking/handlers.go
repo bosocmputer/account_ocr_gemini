@@ -29,6 +29,7 @@ type Handlers struct {
 	Resolve        ResolveSources
 	ReviewActor    func(context.Context, string) (string, error)
 	ReviewAccounts func(context.Context, string) ([]shopbrain.Account, error)
+	Ledger         func(context.Context, string, string) ([]LedgerJournal, error)
 }
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
@@ -41,6 +42,10 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {
 		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
+	}
+	if h.ReviewActor != nil && h.Ledger != nil {
+		routes.POST("/jobs/:id/documents/:document_id/actions", h.documentAction)
+		routes.POST("/jobs/:id/documents/:document_id/confirmations", h.confirmation)
 	}
 	routes.GET("/batches/:id", h.batch)
 }
@@ -334,6 +339,12 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusConflict, "source_changed"
 	case errors.Is(err, ErrReviewLines):
 		code, message = http.StatusUnprocessableEntity, "invalid_review_lines"
+	case errors.Is(err, ErrLedgerMismatch):
+		code, message = http.StatusConflict, "ledger_mismatch"
+	case errors.Is(err, ErrLedgerExists):
+		code, message = http.StatusConflict, "ledger_exists"
+	case errors.Is(err, ErrSaveLocked):
+		code, message = http.StatusConflict, "save_locked"
 	}
 	c.JSON(code, gin.H{"error": message})
 }

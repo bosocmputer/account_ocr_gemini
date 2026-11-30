@@ -86,6 +86,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 	booking.Handlers{
 		Store: store, Resolve: catalog.Resolve,
 		ReviewActor: verifier.AuditUsername, ReviewAccounts: shopbrain.LoadBookingAccounts,
+		Ledger: booking.NewJournalReader(storage.GetMongoDB().Collection(storage.JournalsCollectionName)).FindByNumber,
 		Authorize: func(ctx context.Context, token, shopID string) error {
 			err := verifier.Verify(ctx, token, shopID)
 			switch {

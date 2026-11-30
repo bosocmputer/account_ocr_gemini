@@ -1,0 +1,181 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
+	s, ctx := testStore(t)
+	job, evidenceID := bookingEvidenceFixture(t, s, ctx, "S-01")
+	lease, err := s.Claim(ctx, "shop-a", time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Advance(ctx, lease, evidenceID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	drafter := DraftService{Store: s, Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		return shopbrain.BookingAdvice{Source: shopbrain.BookingRule, Lines: []shopbrain.BookingLine{
+			{Code: "500", Side: "D", AmountSatang: 10700}, {Code: "200", Side: "C", AmountSatang: 10700},
+		}}, nil
+	}}
+	if ran, err := NewWorker(s, testProcessor{draft: drafter.Draft}).RunOne(ctx, "shop-a"); !ran || err != nil {
+		t.Fatalf("create draft: %t %v", ran, err)
+	}
+	ledger := s.jobs.Database().Collection("fixture_canonical_journals")
+	newRouter := func() *gin.Engine {
+		router := gin.New()
+		Handlers{
+			Store: NewStore(s.jobs.Database()),
+			Authorize: func(_ context.Context, token, shop string) error {
+				if token != shop {
+					return ErrForbidden
+				}
+				return nil
+			},
+			Resolve: func(context.Context, string, []string) (map[string]Source, error) {
+				return map[string]Source{job.Source.GroupID: job.Source}, nil
+			},
+			ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil },
+			ReviewAccounts: func(context.Context, string) ([]shopbrain.Account, error) {
+				t.Error("locked draft consulted the chart of accounts")
+				return nil, nil
+			},
+			Ledger: NewJournalReader(ledger).FindByNumber,
+		}.Register(router.Group("/billscan/api/v1/booking"))
+		return router
+	}
+	router := newRouter()
+	prefix := "/jobs/" + job.ID
+	var draft Draft
+	rec := requestBooking(router, "GET", prefix+"/draft?shopid=shop-a", "shop-a", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &draft); rec.Code != http.StatusOK || err != nil || draft.DocumentID == "" {
+		t.Fatalf("draft: %d %s %v", rec.Code, rec.Body, err)
+	}
+	path := prefix + "/documents/" + draft.DocumentID
+	at := time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC)
+	journal := LedgerJournal{
+		DocNo: "PV001", DocumentRef: job.Source.GroupID, DocDate: at, BookCode: "PV",
+		Lines: []LedgerLine{{Code: "500", Debit: 107}, {Code: "200", Credit: 107}},
+		VAT:   []LedgerVAT{{Number: "S-01", Date: at, Base: 100, Rate: 7, Amount: 7}},
+		WHT:   []LedgerWHT{{Number: "WH1", Date: at, Details: []LedgerWHTLine{{Base: 100, Rate: 3, Amount: 3}}}},
+	}
+	makeRequest := func(draftVersion int, journal LedgerJournal) string {
+		raw, err := json.Marshal(map[string]any{"shopid": "shop-a", "action": "begin_save", "expected_version": draftVersion, "journal": journal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	request := makeRequest(1, journal)
+	replies := make(chan int, 2)
+	for range 2 {
+		go func() { replies <- requestBooking(router, "POST", path+"/actions", "shop-a", request).Code }()
+	}
+	first, second := <-replies, <-replies
+	if first == http.StatusOK {
+		first, second = second, first
+	}
+	if first != http.StatusCreated || second != http.StatusOK {
+		t.Fatalf("two offices could dispatch or result was not recoverable: %d/%d", first, second)
+	}
+	again := requestBooking(router, "POST", path+"/actions", "shop-a", request)
+	var attempt SaveAttempt
+	if err := json.Unmarshal(again.Body.Bytes(), &attempt); again.Code != http.StatusOK || err != nil || attempt.ID == "" || attempt.State != SaveAwaiting {
+		t.Fatalf("durable attempt: %d %s %v", again.Code, again.Body, err)
+	}
+	if rec := requestBooking(router, "PATCH", path+"/draft", "shop-a", `{"shopid":"shop-a","expected_version":1,"lines":[]}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "save_locked") {
+		t.Fatalf("a reserved draft could be edited: %d %s", rec.Code, rec.Body)
+	}
+	if rec := requestBooking(router, "PUT", prefix+"/grouping", "shop-a", `{"shopid":"shop-a","expected_version":0,"documents":[[1]]}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "save_locked") {
+		t.Fatalf("a reserved draft could be regrouped: %d %s", rec.Code, rec.Body)
+	}
+	confirmation := `{"shopid":"shop-a","save_attempt_id":"` + attempt.ID + `"}`
+	if rec := requestBooking(router, "POST", path+"/confirmations", "shop-a", confirmation); rec.Code != http.StatusAccepted {
+		t.Fatalf("missing ledger should remain unconfirmed: %d %s", rec.Code, rec.Body)
+	}
+	if rec := requestBooking(router, "POST", path+"/confirmations", "shop-b", confirmation); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-shop confirmation: %d %s", rec.Code, rec.Body)
+	}
+
+	// The canonical API committed a record, but its response did not reach
+	// the browser. The replacement BillScan process must read that record.
+	journal.ID, journal.CreatedAt = "fixed-guid", time.Now().UTC()
+	journal.VAT[0].Amount = 6
+	raw, err := bson.Marshal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row bson.M
+	if err := bson.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	row["shopid"] = "shop-a"
+	if _, err := ledger.InsertOne(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	router = newRouter()
+	mismatch := requestBooking(router, "POST", path+"/confirmations", "shop-a", confirmation)
+	if mismatch.Code != http.StatusConflict || !strings.Contains(mismatch.Body.String(), "ledger_mismatch") {
+		t.Fatalf("mismatching VAT was confirmed: %d %s", mismatch.Code, mismatch.Body)
+	}
+	reopened, err := s.Get(ctx, "shop-a", job.ID)
+	if err != nil || reopened.saveFor(draft.DocumentID) == nil || reopened.saveFor(draft.DocumentID).State != SaveReview || reopened.Events[len(reopened.Events)-1].Reason != "ledger_mismatch" {
+		t.Fatalf("mismatch was not checkpointed: %+v %v", reopened, err)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.vatamount": 7.0}}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile := `{"shopid":"shop-a","action":"request_reconciliation","save_attempt_id":"` + attempt.ID + `"}`
+	final := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile)
+	var confirmed SaveAttempt
+	if err := json.Unmarshal(final.Body.Bytes(), &confirmed); final.Code != http.StatusOK || err != nil ||
+		confirmed.State != SaveConfirmed || confirmed.JournalID != journal.ID || confirmed.ID != attempt.ID {
+		t.Fatalf("not confirmed from canonical data: %d %s %v", final.Code, final.Body, err)
+	}
+	if count, err := ledger.CountDocuments(ctx, bson.M{"shopid": "shop-a"}); err != nil || count != 1 {
+		t.Fatalf("number of actual GL records: %d, %v", count, err)
+	}
+	if rec := requestBooking(router, "POST", path+"/actions", "shop-a", request); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "confirmed") {
+		t.Fatalf("same save intent was reopened: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestPendingSaveReservesTheLedgerNumberAcrossJobsInSameShop(t *testing.T) {
+	s, ctx := testStore(t)
+	reserve := func(shop, group string) error {
+		job, err := s.Submit(ctx, Source{ShopID: shop, GroupID: group, Version: fixtureVersion}, time.Now())
+		if err != nil {
+			return err
+		}
+		_, err = s.jobs.UpdateOne(ctx, jobScope(shop, job.ID), bson.M{"$set": bson.M{"status": StatusCompleted}})
+		if err != nil {
+			return err
+		}
+		job.Status = StatusCompleted
+		draft := Draft{ID: group + "-draft", DocumentID: group + "-doc", Version: 1}
+		_, _, err = s.reserveSave(ctx, job, draft, SaveAttempt{
+			ID: job.ID, DocumentID: draft.DocumentID, DraftID: draft.ID, DraftVersion: 1,
+			StartedAt: time.Now(), State: SaveAwaiting, DocNo: "PV001",
+		})
+		return err
+	}
+	if err := reserve("shop-a", "group-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("shop-a", "group-2"); err != ErrLedgerExists {
+		t.Fatalf("number reserved by two jobs in the same shop: %v", err)
+	}
+	if err := reserve("shop-b", "group-3"); err != nil {
+		t.Fatalf("number leaked across shops: %v", err)
+	}
+}

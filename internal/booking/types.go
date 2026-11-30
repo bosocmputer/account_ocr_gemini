@@ -79,6 +79,7 @@ type Job struct {
 	DraftID       string            `bson:"draft_id,omitempty" json:"draft_id,omitempty"`
 	Grouping      *Grouping         `bson:"grouping,omitempty" json:"grouping,omitempty"`
 	ReviewHeads   map[string]string `bson:"review_heads,omitempty" json:"-"`
+	SaveAttempts  []SaveAttempt     `bson:"save_attempts,omitempty" json:"save_attempts,omitempty"`
 	Events        []Event           `bson:"events" json:"events"`
 }
 

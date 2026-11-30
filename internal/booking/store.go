@@ -28,6 +28,11 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			Options: options.Index().SetUnique(true),
 		},
 		{Keys: bson.D{{Key: "job_id", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{
+			Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "save_attempts.docno", Value: 1}},
+			Options: options.Index().SetUnique(true).
+				SetPartialFilterExpression(bson.M{"save_attempts.docno": bson.M{"$exists": true}}),
+		},
 		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}}},
 		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "lease_until", Value: 1}}},
 		{Keys: bson.D{{Key: "stage", Value: 1}, {Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}}},

@@ -49,6 +49,9 @@ func (s *Store) SetGrouping(ctx context.Context, shopID, jobID string, expected 
 			return job, nil
 		}
 	}
+	if len(job.SaveAttempts) != 0 {
+		return Job{}, ErrSaveLocked
+	}
 	if expected != version || job.Stage != StageDraft || (job.Status != StatusCompleted && job.Status != StatusNeedsAction) {
 		return Job{}, ErrVersionConflict
 	}
