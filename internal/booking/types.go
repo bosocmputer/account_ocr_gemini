@@ -22,6 +22,7 @@ const (
 	StatusRunning     Status = "running"
 	StatusRetryWait   Status = "retry_wait"
 	StatusNeedsAction Status = "needs_action"
+	StatusCancelled   Status = "cancelled"
 	StatusCompleted   Status = "completed"
 )
 

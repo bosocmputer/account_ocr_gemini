@@ -65,6 +65,20 @@ func TestBookingSourceStatusesDistinguishIntakeAndActualDraftState(t *testing.T)
 	if rows[0].JobID != mixed.ID || rows[1].SourceVersion != fixtureVersion || rows[3].JobID != "" || rows[3].SourceVersion != "" {
 		t.Fatalf("status lost scope or intake information: %+v", rows)
 	}
+	var controls []struct {
+		UnstartedReadRevision int64 `json:"unstarted_read_revision"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &controls); err != nil || controls[2].UnstartedReadRevision != queued.Revision || controls[0].UnstartedReadRevision != 0 {
+		t.Fatalf("expected cancel control for only the unread job: %+v, %v", controls, err)
+	}
+	if _, err := store.Claim(ctx, "shop-a", time.Now(), stageLease); err != nil {
+		t.Fatal(err)
+	}
+	inFlight := requestBooking(router, "POST", "/jobs/status", "shop-a", request)
+	controls = nil
+	if err := json.Unmarshal(inFlight.Body.Bytes(), &controls); inFlight.Code != http.StatusOK || err != nil || len(controls) != 4 || controls[2].UnstartedReadRevision != 0 {
+		t.Fatalf("running work exposed the unused-queue control: %d %s, %v", inFlight.Code, inFlight.Body, err)
+	}
 	if rec := requestBooking(router, "POST", "/jobs/status", "shop-b", request); rec.Code != http.StatusForbidden {
 		t.Fatalf("foreign caller received state: %d %s", rec.Code, rec.Body)
 	}

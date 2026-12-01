@@ -65,13 +65,27 @@ func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage, lane 
 			span.End()
 		}()
 	}
+	defer func() {
+		if errors.Is(runErr, ErrLeaseLost) {
+			runErr = nil
+		}
+	}()
 	if lease.Job.StageAttempt > maxStageAttempts {
 		return true, w.store.park(ctx, lease, "attempt_limit", w.now())
 	}
 
 	workCtx, cancel := context.WithTimeout(context.WithValue(ctx, workerJobKey{}, lease.Job), stageTimeout)
 	defer cancel()
+	if lease.Job.Stage == StageEvidence {
+		readCtx, stop := context.WithCancelCause(workCtx)
+		defer stop(nil)
+		go w.store.watchReadLease(readCtx, lease, stop)
+		workCtx = readCtx
+	}
 	resultID, stageErr := w.process(workCtx, lease.Job)
+	if errors.Is(context.Cause(workCtx), ErrLeaseLost) {
+		return true, nil
+	}
 	now := w.now()
 	if stageErr == nil && identifier.MatchString(resultID) {
 		return true, w.store.Advance(ctx, lease, resultID, now)

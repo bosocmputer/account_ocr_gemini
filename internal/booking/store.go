@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
 
 type Store struct {
@@ -21,7 +22,9 @@ type Store struct {
 }
 
 func NewStore(db *mongo.Database) *Store {
-	return &Store{jobs: db.Collection("booking_jobs"), batches: db.Collection("booking_batches")}
+	// Lease observation and action revisions need the current queue state.
+	jobs := db.Collection("booking_jobs", options.Collection().SetReadPreference(readpref.Primary()))
+	return &Store{jobs: jobs, batches: db.Collection("booking_batches")}
 }
 
 func (s *Store) EnsureIndexes(ctx context.Context) error {
@@ -217,11 +220,7 @@ func (s *Store) Defer(ctx context.Context, lease Lease, reason string, now, retr
 func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, status Status, reason, resultID string, set, unset bson.M) error {
 	now = now.UTC()
 	job := lease.Job
-	filter := jobScope(job.Source.ShopID, job.ID)
-	filter["status"] = StatusRunning
-	filter["stage"] = job.Stage
-	filter["attempt"] = job.Attempt
-	filter["revision"] = job.Revision
+	filter := leaseScope(lease)
 	filter["lease_until"] = bson.M{"$gt": now}
 	set["updated_at"] = now
 	event := Event{
@@ -249,6 +248,16 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 		s.Instrumentation.stageFinished(ctx, job, event)
 	}
 	return err
+}
+
+func leaseScope(lease Lease) bson.M {
+	job := lease.Job
+	filter := jobScope(job.Source.ShopID, job.ID)
+	filter["status"] = StatusRunning
+	filter["stage"] = job.Stage
+	filter["attempt"] = job.Attempt
+	filter["revision"] = job.Revision
+	return filter
 }
 
 func jobScope(shopID, jobID string) bson.M {

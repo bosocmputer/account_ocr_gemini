@@ -10,13 +10,14 @@ import (
 )
 
 type SourceStatus struct {
-	GroupID       string           `json:"group_id"`
-	SourceVersion string           `json:"source_version,omitempty"`
-	JobID         string           `json:"job_id,omitempty"`
-	Status        string           `json:"status"`
-	Stage         Stage            `json:"stage,omitempty"`
-	Reason        string           `json:"reason,omitempty"`
-	Documents     []DocumentStatus `json:"documents,omitempty"`
+	GroupID               string           `json:"group_id"`
+	SourceVersion         string           `json:"source_version,omitempty"`
+	JobID                 string           `json:"job_id,omitempty"`
+	Status                string           `json:"status"`
+	Stage                 Stage            `json:"stage,omitempty"`
+	Reason                string           `json:"reason,omitempty"`
+	Documents             []DocumentStatus `json:"documents,omitempty"`
+	UnstartedReadRevision int64            `json:"unstarted_read_revision,omitempty"`
 }
 
 type DocumentStatus struct {
@@ -79,6 +80,7 @@ func (s *Store) sourceStatuses(ctx context.Context, shopID string, groups []stri
 	}
 	rows, err := s.jobs.Find(ctx, bson.M{"shopid": shopID, "$or": queries}, options.Find().SetProjection(bson.M{
 		"job_id": 1, "group_id": 1, "status": 1, "stage": 1, "draft_id": 1, "grouping": 1,
+		"attempt": 1, "revision": 1,
 		"save_attempts": 1, "events": bson.M{"$slice": -1},
 	}))
 	if err != nil {
@@ -111,6 +113,9 @@ func (s *Store) sourceStatuses(ctx context.Context, shopID string, groups []stri
 			continue
 		}
 		row.JobID, row.Stage, row.Status = job.ID, job.Stage, string(job.Status)
+		if job.Status == StatusQueued && job.Stage == StageEvidence && job.Attempt == 0 {
+			row.UnstartedReadRevision = job.Revision
+		}
 		if len(job.Events) != 0 {
 			row.Reason = job.Events[0].Reason
 		}

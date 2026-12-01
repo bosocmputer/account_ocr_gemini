@@ -47,6 +47,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.GET("/jobs/:id/evidence", h.evidence)
 	routes.GET("/jobs/:id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
+	if h.ReviewActor != nil {
+		routes.POST("/jobs/:id/actions", h.readAction)
+	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {
 		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
 	}
@@ -162,7 +165,7 @@ func (h Handlers) job(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, job)
+	h.writeJob(c, http.StatusOK, job)
 }
 
 func (h Handlers) currentJob(c *gin.Context) {
@@ -194,7 +197,7 @@ func (h Handlers) currentJob(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, job)
+	h.writeJob(c, http.StatusOK, job)
 }
 
 type groupingRequest struct {
