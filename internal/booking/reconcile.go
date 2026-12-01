@@ -276,6 +276,10 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		writeError(c, ErrVersionConflict)
 		return
 	}
+	if draft.Reason == originalJournalRequired {
+		writeError(c, ErrRelatedActionRequired)
+		return
+	}
 	proof, err := journalProof(*req.Journal)
 	if err != nil {
 		writeError(c, err)

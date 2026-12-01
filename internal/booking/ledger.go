@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
 
 // LedgerJournal is the accounting projection of a journal. It is used for
@@ -87,20 +88,41 @@ func NewJournalReader(journals *mongo.Collection) JournalReader {
 }
 
 func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) ([]LedgerJournal, error) {
-	cursor, err := r.journals.Find(ctx,
-		bson.M{"shopid": shopID, "docno": docNo, "deletedat": nil},
-		options.Find().SetLimit(2).SetProjection(bson.M{
-			"_id": 0, "guidfixed": 1, "createdat": 1, "updatedat": 1,
-			"docno": 1, "documentref": 1, "docdate": 1, "bookcode": 1, "branchcode": 1, "docformat": 1,
-			"debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
-			"journaldetail.accountcode": 1, "journaldetail.debitamount": 1, "journaldetail.creditamount": 1,
-			"vats.vatdocno": 1, "vats.vatdate": 1, "vats.vattype": 1, "vats.vatmode": 1, "vats.vatperiod": 1,
-			"vats.vatyear": 1, "vats.vatbase": 1, "vats.vatrate": 1, "vats.vatamount": 1, "vats.exceptvat": 1,
-			"vats.custtaxid": 1, "vats.branchcode": 1, "vats.vatsubmit": 1,
-			"taxes.taxdocno": 1, "taxes.taxdate": 1, "taxes.taxtype": 1, "taxes.conditiontaxtype": 1, "taxes.custtype": 1,
-			"taxes.custtaxid": 1, "taxes.taxsubmit": 1, "taxes.taxsubmitmonth": 1, "taxes.taxsubmityear": 1,
-			"taxes.details.taxbase": 1, "taxes.details.taxrate": 1, "taxes.details.taxamount": 1,
-		}))
+	return r.find(ctx, bson.M{"shopid": shopID, "docno": docNo, "deletedat": nil}, bson.M{
+		"_id": 0, "guidfixed": 1, "createdat": 1, "updatedat": 1,
+		"docno": 1, "documentref": 1, "docdate": 1, "bookcode": 1, "branchcode": 1, "docformat": 1,
+		"debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
+		"journaldetail.accountcode": 1, "journaldetail.debitamount": 1, "journaldetail.creditamount": 1,
+		"vats.vatdocno": 1, "vats.vatdate": 1, "vats.vattype": 1, "vats.vatmode": 1, "vats.vatperiod": 1,
+		"vats.vatyear": 1, "vats.vatbase": 1, "vats.vatrate": 1, "vats.vatamount": 1, "vats.exceptvat": 1,
+		"vats.custtaxid": 1, "vats.branchcode": 1, "vats.vatsubmit": 1,
+		"taxes.taxdocno": 1, "taxes.taxdate": 1, "taxes.taxtype": 1, "taxes.conditiontaxtype": 1, "taxes.custtype": 1,
+		"taxes.custtaxid": 1, "taxes.taxsubmit": 1, "taxes.taxsubmitmonth": 1, "taxes.taxsubmityear": 1,
+		"taxes.details.taxbase": 1, "taxes.details.taxrate": 1, "taxes.details.taxamount": 1,
+	})
+}
+
+func (r JournalReader) FindByID(ctx context.Context, shopID, journalID string) (LedgerJournal, error) {
+	// A secondary can still show a journal that was just revised or deleted.
+	primary, err := r.journals.Clone(options.Collection().SetReadPreference(readpref.Primary()))
+	if err != nil {
+		return LedgerJournal{}, err
+	}
+	r.journals = primary
+	journals, err := r.find(ctx, bson.M{"shopid": shopID, "guidfixed": journalID, "deletedat": nil}, bson.M{
+		"_id": 0, "guidfixed": 1, "docno": 1, "docdate": 1, "bookcode": 1, "documentref": 1, "createdat": 1, "updatedat": 1,
+	})
+	if err != nil {
+		return LedgerJournal{}, err
+	}
+	if len(journals) != 1 {
+		return LedgerJournal{}, ErrNotFound
+	}
+	return journals[0], nil
+}
+
+func (r JournalReader) find(ctx context.Context, filter, fields bson.M) ([]LedgerJournal, error) {
+	cursor, err := r.journals.Find(ctx, filter, options.Find().SetLimit(2).SetProjection(fields))
 	if err != nil {
 		return nil, err
 	}

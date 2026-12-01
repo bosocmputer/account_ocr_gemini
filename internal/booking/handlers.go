@@ -32,6 +32,7 @@ type Handlers struct {
 	ReviewActor       func(context.Context, string) (string, error)
 	ReviewAccounts    func(context.Context, string) ([]shopbrain.Account, error)
 	Ledger            func(context.Context, string, string) ([]LedgerJournal, error)
+	OriginalLedger    func(context.Context, string, string) (LedgerJournal, error)
 	OnLedgerConfirmed func(shopID string)
 }
 
@@ -51,6 +52,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	if h.ReviewActor != nil {
 		routes.POST("/jobs/:id/actions", h.readAction)
 		routes.POST("/jobs/:id/documents/:document_id/actions", h.documentAction)
+	}
+	if h.ReviewActor != nil && h.OriginalLedger != nil {
+		routes.PUT("/jobs/:id/documents/:document_id/original-journal", h.linkOriginalJournal)
 	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {
 		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
@@ -255,6 +259,7 @@ func (h Handlers) draft(c *gin.Context) {
 		return
 	}
 	draft.CanRecalculate = h.ReviewActor != nil && canRecalculate(job, draft)
+	h.presentRelatedDocument(ctx, job, &draft)
 	c.JSON(http.StatusOK, draft)
 }
 
@@ -378,6 +383,12 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusConflict, "ledger_exists"
 	case errors.Is(err, ErrSaveLocked):
 		code, message = http.StatusConflict, "save_locked"
+	case errors.Is(err, ErrOriginalChanged):
+		code, message = http.StatusConflict, "original_journal_changed"
+	case errors.Is(err, ErrOriginalUnverified):
+		code, message = http.StatusConflict, "original_journal_unverified"
+	case errors.Is(err, ErrRelatedActionRequired):
+		code, message = http.StatusConflict, "related_action_required"
 	}
 	c.JSON(code, gin.H{"error": message})
 }

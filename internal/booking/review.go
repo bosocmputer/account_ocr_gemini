@@ -215,6 +215,10 @@ func (h Handlers) review(c *gin.Context) {
 		writeError(c, ErrVersionConflict)
 		return
 	}
+	if draft.Reason == originalJournalRequired {
+		writeError(c, ErrRelatedActionRequired)
+		return
+	}
 	if draft.Save != nil {
 		writeError(c, ErrSaveLocked)
 		return

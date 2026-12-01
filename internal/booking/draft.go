@@ -31,24 +31,25 @@ type TaxReview struct {
 }
 
 type Draft struct {
-	ID             string                  `bson:"_id" json:"draft_id"`
-	Source         Source                  `bson:",inline" json:"source"`
-	EvidenceID     string                  `bson:"evidence_id" json:"evidence_id"`
-	DocumentID     string                  `bson:"document_id,omitempty" json:"document_id,omitempty"`
-	Version        int64                   `bson:"version" json:"version"`
-	PreviousID     string                  `bson:"previous_draft_id,omitempty" json:"-"`
-	State          string                  `bson:"state" json:"state"`
-	Reason         string                  `bson:"reason,omitempty" json:"reason,omitempty"`
-	Number         string                  `bson:"document_number,omitempty" json:"document_number,omitempty"`
-	DocumentType   string                  `bson:"document_type,omitempty" json:"document_type,omitempty"`
-	Currency       string                  `bson:"currency,omitempty" json:"currency,omitempty"`
-	TotalSatang    int64                   `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
-	Advice         shopbrain.BookingAdvice `bson:"advice" json:"advice"`
-	VAT            TaxReview               `bson:"vat_review" json:"vat_review"`
-	WHT            TaxReview               `bson:"withholding_review" json:"withholding_review"`
-	Review         *DraftReview            `bson:"-" json:"review,omitempty"`
-	Save           *SaveAttempt            `bson:"-" json:"save,omitempty"`
-	CanRecalculate bool                    `bson:"-" json:"can_recalculate"`
+	ID              string                  `bson:"_id" json:"draft_id"`
+	Source          Source                  `bson:",inline" json:"source"`
+	EvidenceID      string                  `bson:"evidence_id" json:"evidence_id"`
+	DocumentID      string                  `bson:"document_id,omitempty" json:"document_id,omitempty"`
+	Version         int64                   `bson:"version" json:"version"`
+	PreviousID      string                  `bson:"previous_draft_id,omitempty" json:"-"`
+	State           string                  `bson:"state" json:"state"`
+	Reason          string                  `bson:"reason,omitempty" json:"reason,omitempty"`
+	Number          string                  `bson:"document_number,omitempty" json:"document_number,omitempty"`
+	DocumentType    string                  `bson:"document_type,omitempty" json:"document_type,omitempty"`
+	Currency        string                  `bson:"currency,omitempty" json:"currency,omitempty"`
+	TotalSatang     int64                   `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
+	Advice          shopbrain.BookingAdvice `bson:"advice" json:"advice"`
+	VAT             TaxReview               `bson:"vat_review" json:"vat_review"`
+	WHT             TaxReview               `bson:"withholding_review" json:"withholding_review"`
+	Review          *DraftReview            `bson:"-" json:"review,omitempty"`
+	Save            *SaveAttempt            `bson:"-" json:"save,omitempty"`
+	CanRecalculate  bool                    `bson:"-" json:"can_recalculate"`
+	RelatedDocument *RelatedDocument        `bson:"-" json:"related_document,omitempty"`
 }
 
 type DraftService struct {
@@ -192,8 +193,8 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		draft.State, draft.Reason = DraftInformation, "conflicting_amounts"
 		draft.Advice.Question = "พบยอดเงินต่างกันในเอกสารชุดนี้ กรุณายืนยันยอดสำหรับบันทึก"
 		return nil
-	case needsEarlierJournal(bill.DocumentType):
-		draft.State, draft.Reason = DraftInformation, "original_journal_required"
+	case relatedAction(bill.DocumentType) != "":
+		draft.State, draft.Reason = DraftInformation, originalJournalRequired
 		draft.Advice.Question = "กรุณาเลือกรายการบัญชีเดิมที่เอกสารนี้อ้างถึง"
 		return nil
 	case !localBillCurrency(bill.Currency):
@@ -251,20 +252,6 @@ func localBillCurrency(currency string) bool {
 	default:
 		return false
 	}
-}
-
-func needsEarlierJournal(documentType string) bool {
-	name := strings.ToLower(documentType)
-	for _, want := range []string{
-		"ใบลดหนี้", "ใบเพิ่มหนี้", "credit note", "debit note",
-		"หนังสือรับรองการหักภาษี", "หนังสือรับรองหัก", "50 ทวิ", "withholding tax certificate",
-		"สลิป", "หลักฐานการโอนเงิน", "transfer slip", "payment confirmation",
-	} {
-		if strings.Contains(name, want) {
-			return true
-		}
-	}
-	return false
 }
 
 func consistentBillTotal(bill shopbrain.BookingBill) bool {

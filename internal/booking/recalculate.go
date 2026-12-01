@@ -69,7 +69,7 @@ func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64)
 }
 
 func canRecalculate(job Job, draft Draft) bool {
-	return job.Status == StatusCompleted && draft.DocumentID != "" && draft.State != DraftGrouping && draft.Save == nil
+	return job.Status == StatusCompleted && draft.DocumentID != "" && draft.State != DraftGrouping && draft.Reason != originalJournalRequired && draft.Save == nil
 }
 
 func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, actor string, now time.Time) (Job, error) {

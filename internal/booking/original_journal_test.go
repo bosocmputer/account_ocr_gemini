@@ -1,0 +1,159 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing.T) {
+	s, ctx := testStore(t)
+	job := submitFixture(t, ctx, s, "shop-a", time.Now())
+	evidence := Evidence{ID: "evidence-related", Source: job.Source}
+	for i, kind := range []string{"ใบลดหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย"} {
+		page := fixtureExtractedPage()
+		page.Fields["document_type"] = Observed{State: ObservationFound, Text: kind}
+		page.Fields["document_number"] = Observed{State: ObservationFound, Text: fmt.Sprintf("RELATED-%d", i+1)}
+		ref := PageRef{FileID: "one-pdf", FileNumber: 1, PageNumber: i + 1, ReadID: fmt.Sprintf("page-%d", i+1)}
+		if err := s.putPage(ctx, "shop-a", ref.ReadID, page); err != nil {
+			t.Fatal(err)
+		}
+		evidence.Pages = append(evidence.Pages, ref)
+	}
+	if err := insertMissing(ctx, s.evidenceCollection(), evidence.ID, evidence); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := s.Claim(ctx, "shop-a", time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Advance(ctx, lease, evidence.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	drafter := DraftService{Store: s, Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		t.Fatal("a related document reached independent booking advice")
+		return shopbrain.BookingAdvice{}, nil
+	}}
+	worker := NewWorker(s, testProcessor{draft: drafter.Draft})
+	run := func() {
+		t.Helper()
+		if ran, err := worker.RunOne(ctx, "shop-a"); !ran || err != nil {
+			t.Fatalf("draft worker: %t %v", ran, err)
+		}
+	}
+	run()
+	grouped, err := s.SetGrouping(ctx, "shop-a", job.ID, 0, [][]int{{1}, {2}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run()
+	run()
+	first, second := grouped.Grouping.Documents[0].ID, grouped.Grouping.Documents[1].ID
+
+	ledger := s.jobs.Database().Collection("fixture_ledger")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, row := range []bson.M{
+		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV"},
+		{"shopid": "shop-a", "guidfixed": "journal-c", "docno": "PV-101", "docdate": now, "updatedat": now, "bookcode": "PV"},
+		{"shopid": "shop-a", "guidfixed": "pending-journal", "docno": "PV-102", "docdate": now, "updatedat": now, "bookcode": "PV", "documentref": "original-group"},
+		{"shopid": "shop-b", "guidfixed": "journal-b", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV"},
+	} {
+		if _, err := ledger.InsertOne(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prior, err := s.Submit(ctx, Source{ShopID: "shop-a", GroupID: "original-group", Version: fixtureVersion}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.jobs.UpdateOne(ctx, jobScope("shop-a", prior.ID), bson.M{"$set": bson.M{
+		"save_attempts": []SaveAttempt{{DocNo: "PV-102", State: SaveAwaiting}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	Handlers{Store: s, Authorize: func(context.Context, string, string) error { return nil },
+		ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil },
+		Resolve: func(context.Context, string, []string) (map[string]Source, error) {
+			return map[string]Source{job.Source.GroupID: job.Source}, nil
+		}, Ledger: NewJournalReader(ledger).FindByNumber, OriginalLedger: NewJournalReader(ledger).FindByID,
+	}.Register(router.Group("/billscan/api/v1/booking"))
+
+	path := func(doc string) string { return "/jobs/" + job.ID + "/documents/" + doc }
+	selectJournal := func(doc, id, number string, revision int, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"shopid":"shop-a","journal_id":%q,"docno":%q,"expected_version":1,"expected_link_revision":%d}`, id, number, revision)
+		res := requestBooking(router, "PUT", path(doc)+"/original-journal", "accountant", body)
+		if res.Code != want {
+			t.Fatalf("link expected %d, got %d: %s", want, res.Code, res.Body)
+		}
+	}
+	type relatedView struct {
+		Status     string `json:"status"`
+		NextAction string `json:"next_action"`
+		Original   *struct {
+			ID       string `json:"journal_id"`
+			Revision int    `json:"revision"`
+		} `json:"original_journal"`
+	}
+	read := func(doc string) relatedView {
+		t.Helper()
+		res := requestBooking(router, "GET", path(doc)+"/draft?shopid=shop-a", "accountant", "")
+		var view struct {
+			Draft
+			Related relatedView `json:"related_document"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &view); res.Code != http.StatusOK || err != nil || view.State != DraftInformation || len(view.Advice.Lines) != 0 {
+			t.Fatalf("expected advisory draft: %d %s %v", res.Code, res.Body, err)
+		}
+		return view.Related
+	}
+	selectJournal(first, "journal-b", "PV-100", 0, http.StatusNotFound)
+	selectJournal(first, "pending-journal", "PV-102", 0, http.StatusConflict)
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": "pending-journal"}, bson.M{"$unset": bson.M{"documentref": ""}}); err != nil {
+		t.Fatal(err)
+	}
+	selectJournal(first, "pending-journal", "PV-102", 0, http.StatusConflict)
+	selectJournal(first, "journal-a", "PV-100", 0, http.StatusOK)
+	selectJournal(first, "journal-a", "PV-100", 0, http.StatusOK)
+	selectJournal(first, "journal-c", "PV-101", 0, http.StatusConflict)
+	credit := read(first)
+	if credit.Status != "linked" || credit.NextAction != "review_credit_adjustment" || credit.Original == nil || credit.Original.ID != "journal-a" || credit.Original.Revision != 1 {
+		t.Fatalf("credit note used an invalid or duplicate link: %+v", credit)
+	}
+	certificate := read(second)
+	if certificate.Status != "select_original" || certificate.NextAction != "review_withholding_evidence" || certificate.Original != nil {
+		t.Fatalf("second document inherited a link or wrong action: %+v", certificate)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": "journal-a"}, bson.M{"$set": bson.M{"updatedat": now.Add(time.Minute)}}); err != nil {
+		t.Fatal(err)
+	}
+	if changed := read(first); changed.Status != "original_changed" {
+		t.Fatalf("revised journal still claims a fresh link: %+v", changed)
+	}
+	selectJournal(first, "journal-a", "PV-100", 1, http.StatusOK)
+	if renewed := read(first); renewed.Status != "linked" || renewed.Original.Revision != 2 {
+		t.Fatalf("cannot acknowledge the latest version: %+v", renewed)
+	}
+	post := requestBooking(router, "POST", path(first)+"/actions", "accountant", `{"shopid":"shop-a","action":"begin_save","expected_version":1,"journal":{}}`)
+	if post.Code != http.StatusConflict || post.Body.String() != `{"error":"related_action_required"}` {
+		t.Fatalf("could post an independent journal for a linked credit note: %d %s", post.Code, post.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": "journal-a"}, bson.M{"$set": bson.M{"deletedat": now.Add(time.Minute)}}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted := read(first); deleted.Status != "original_missing" {
+		t.Fatalf("deleted journal still claims a live link: %+v", deleted)
+	}
+	saved, err := s.Get(ctx, "shop-a", job.ID)
+	if err != nil || len(saved.SaveAttempts) != 0 || saved.Events[len(saved.Events)-1].Actor != "accountant" {
+		t.Fatalf("link changed save state or missed audit: %+v %v", saved, err)
+	}
+}

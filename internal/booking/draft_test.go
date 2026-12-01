@@ -141,7 +141,7 @@ func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
 }
 
 func TestDraftRequestsOriginalJournalForDocumentsThatAdjustAnEarlierEntry(t *testing.T) {
-	for _, kind := range []string{"ใบลดหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย", "หลักฐานการโอนเงิน"} {
+	for _, kind := range []string{"ใบลดหนี้", "ใบเพิ่มหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย", "50ทวิ", "หลักฐานการโอนเงิน", "หลักฐานชำระเงิน", "Proof of Payment"} {
 		d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 			t.Fatalf("%s unexpectedly requested an independent journal", kind)
 			return shopbrain.BookingAdvice{}, nil
