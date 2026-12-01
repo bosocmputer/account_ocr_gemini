@@ -105,6 +105,8 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		Ledger: ledger.FindByNumber, OriginalLedger: ledger.FindByID,
 		OriginalWithholding: ledger.FindWithholdingByID,
 		OriginalAdjustment:  ledger.FindAdjustmentByID,
+		OriginalPayment:     ledger.FindPaymentOriginalByID,
+		PaymentJournals:     ledger.FindPaymentJournals,
 		AttachmentReader:    reader,
 		OnLedgerConfirmed:   brain.InvalidateShop,
 		Authorize: func(ctx context.Context, token, shopID string) error {

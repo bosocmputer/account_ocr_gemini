@@ -23,6 +23,7 @@ type LedgerJournal struct {
 	UpdatedAt   time.Time    `bson:"updatedat" json:"-"`
 	DocNo       string       `bson:"docno" json:"docno"`
 	DocumentRef string       `bson:"documentref" json:"documentref"`
+	ExternalRef string       `bson:"exdocrefno" json:"-"`
 	DocDate     time.Time    `bson:"docdate" json:"docdate"`
 	BookCode    string       `bson:"bookcode" json:"bookcode"`
 	BranchCode  string       `bson:"branchcode" json:"branchcode"`
@@ -126,6 +127,39 @@ func (r JournalReader) FindAdjustmentByID(ctx context.Context, shopID, journalID
 		fields[field] = 1
 	}
 	return r.findActiveByID(ctx, shopID, journalID, fields)
+}
+
+func (r JournalReader) FindPaymentOriginalByID(ctx context.Context, shopID, journalID string) (LedgerJournal, error) {
+	fields := maps.Clone(originalJournalFields)
+	for _, field := range []string{"exdocrefno", "debtaccounttype", "debtor.code", "creditor.code", "vats.vatdocno"} {
+		fields[field] = 1
+	}
+	return r.findActiveByID(ctx, shopID, journalID, fields)
+}
+
+func (r JournalReader) FindPaymentJournals(ctx context.Context, shopID, originalID, reference, date string) ([]LedgerJournal, error) {
+	at, err := time.ParseInLocation(time.DateOnly, date, time.FixedZone("ICT", 7*3600))
+	if err != nil || shopID == "" || originalID == "" || !validPaymentReference(reference) {
+		return nil, ErrInput
+	}
+	primary, err := r.journals.Clone(options.Collection().SetReadPreference(readpref.Primary()))
+	if err != nil {
+		return nil, err
+	}
+	r.journals = primary
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	key := documentNumberKey(reference)
+	values := bson.A{strings.TrimSpace(reference), key, strings.ToLower(key)}
+	return r.find(ctx, bson.M{
+		"shopid": shopID, "deletedat": nil, "iscancel": bson.M{"$ne": true}, "guidfixed": bson.M{"$ne": originalID},
+		"docdate": bson.M{"$gte": at, "$lt": at.AddDate(0, 0, 1)},
+		"$or":     bson.A{bson.M{"docno": bson.M{"$in": values}}, bson.M{"exdocrefno": bson.M{"$in": values}}},
+	}, bson.M{
+		"_id": 0, "guidfixed": 1, "docno": 1, "exdocrefno": 1, "docdate": 1, "debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
+		"journaldetail.debitamount": 1, "journaldetail.creditamount": 1,
+	})
 }
 
 func (r JournalReader) findActiveByID(ctx context.Context, shopID, journalID string, fields bson.M) (LedgerJournal, error) {

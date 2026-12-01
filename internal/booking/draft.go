@@ -47,6 +47,7 @@ type Draft struct {
 	VAT             TaxReview               `bson:"vat_review" json:"vat_review"`
 	WHT             TaxReview               `bson:"withholding_review" json:"withholding_review"`
 	Adjustment      *AdjustmentEvidence     `bson:"adjustment,omitempty" json:"-"`
+	Payment         *PaymentEvidence        `bson:"payment_evidence,omitempty" json:"-"`
 	Review          *DraftReview            `bson:"-" json:"review,omitempty"`
 	Save            *SaveAttempt            `bson:"-" json:"save,omitempty"`
 	CanRecalculate  bool                    `bson:"-" json:"can_recalculate"`
@@ -171,6 +172,9 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase)
 	if isAdjustmentAction(relatedAction(bill.DocumentType)) {
 		draft.Adjustment = &facts.adjustment
+	}
+	if relatedAction(bill.DocumentType) == reviewPaymentEvidence {
+		draft.Payment = &facts.payment
 	}
 	if grouped || !facts.mixed {
 		draft.DocumentID = documentID

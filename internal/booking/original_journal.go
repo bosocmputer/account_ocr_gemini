@@ -44,8 +44,11 @@ type RelatedDocument struct {
 	CanExport           bool                 `json:"can_export,omitempty"`
 	CanCheckWithholding bool                 `json:"can_check_withholding,omitempty"`
 	CanCheckAdjustment  bool                 `json:"can_check_adjustment,omitempty"`
+	CanCheckPayment     bool                 `json:"can_check_payment,omitempty"`
 	Original            *OriginalJournalLink `json:"original_journal,omitempty"`
 }
+
+const reviewPaymentEvidence = "review_payment_evidence"
 
 func relatedAction(documentType string) string {
 	name := strings.ToLower(documentType)
@@ -58,8 +61,9 @@ func relatedAction(documentType string) string {
 		strings.Contains(name, "withholding tax certificate"):
 		return reviewWithholdingEvidence
 	case strings.Contains(name, "สลิป"), strings.Contains(name, "หลักฐานการโอนเงิน"), strings.Contains(name, "หลักฐานโอนเงิน"), strings.Contains(name, "หลักฐานการชำระเงิน"),
-		strings.Contains(name, "หลักฐานชำระเงิน"), strings.Contains(name, "transfer slip"), strings.Contains(name, "payment confirmation"), strings.Contains(name, "proof of payment"):
-		return "review_payment_evidence"
+		strings.Contains(name, "หลักฐานชำระเงิน"), strings.Contains(name, "ใบเสร็จรับเงินค่าชำระหนี้"), strings.Contains(name, "transfer slip"),
+		strings.Contains(name, "payment confirmation"), strings.Contains(name, "proof of payment"):
+		return reviewPaymentEvidence
 	default:
 		return ""
 	}
@@ -274,7 +278,8 @@ func (h Handlers) relatedDocumentView(draft Draft, canLink bool, status string, 
 	return &RelatedDocument{NextAction: action, CanLink: canLink, Status: status, Original: original,
 		CanExport:           linked && h.AttachmentReader != nil,
 		CanCheckWithholding: linked && action == reviewWithholdingEvidence && h.OriginalWithholding != nil,
-		CanCheckAdjustment:  linked && isAdjustmentAction(action) && h.OriginalAdjustment != nil}
+		CanCheckAdjustment:  linked && isAdjustmentAction(action) && h.OriginalAdjustment != nil,
+		CanCheckPayment:     linked && action == reviewPaymentEvidence && h.OriginalPayment != nil && h.PaymentJournals != nil}
 }
 
 func (h Handlers) presentRelatedDocument(ctx context.Context, job Job, draft *Draft) {

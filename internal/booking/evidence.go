@@ -17,7 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const evidenceSchemaVersion = "3"
+const evidenceSchemaVersion = "4"
 
 const (
 	ObservationFound    = "found"
@@ -34,7 +34,10 @@ var (
 		"buyer_name", "buyer_tax_id", "buyer_branch",
 		"currency", "subtotal", "vat", "withholding", "withholding_base", "total", "payment", "items",
 	}
-	adjustmentFieldNames = []string{"original_invoice_number", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total"}
+	optionalEvidenceFieldNames = []string{
+		"original_invoice_number", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total",
+		"payment_reference", "payment_invoice_number", "paid_amount",
+	}
 )
 
 type Media struct {
@@ -107,7 +110,7 @@ func (p ExtractedPage) valid() bool {
 		}
 	}
 	for name, field := range p.Fields {
-		if !slices.Contains(evidenceFieldNames, name) && !slices.Contains(adjustmentFieldNames, name) {
+		if !slices.Contains(evidenceFieldNames, name) && !slices.Contains(optionalEvidenceFieldNames, name) {
 			return false
 		}
 		limit := 512

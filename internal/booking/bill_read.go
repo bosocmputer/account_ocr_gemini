@@ -15,6 +15,7 @@ type billRead struct {
 	mixed, unreadable, amountConflict bool
 	whtBase                           *int64
 	adjustment                        AdjustmentEvidence
+	payment                           PaymentEvidence
 }
 
 func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
@@ -32,6 +33,7 @@ func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.Book
 			return shopbrain.BookingBill{}, billRead{}, err
 		}
 		facts.adjustment.observe(page.Fields)
+		facts.payment.observe(page.Fields)
 		for _, name := range []string{
 			"document_number", "document_date", "document_type", "seller_name", "seller_tax_id",
 			"buyer_name", "buyer_tax_id", "currency", "payment",
@@ -78,6 +80,7 @@ func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.Book
 		bill.TotalSatang = *amount
 	}
 	facts.whtBase = amounts["withholding_base"]
+	facts.payment.Date = bill.Date
 	return bill, facts, nil
 }
 

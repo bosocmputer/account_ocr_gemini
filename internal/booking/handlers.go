@@ -35,6 +35,8 @@ type Handlers struct {
 	OriginalLedger      func(context.Context, string, string) (LedgerJournal, error)
 	OriginalWithholding func(context.Context, string, string) (LedgerJournal, error)
 	OriginalAdjustment  func(context.Context, string, string) (LedgerJournal, error)
+	OriginalPayment     func(context.Context, string, string) (LedgerJournal, error)
+	PaymentJournals     func(context.Context, string, string, string, string) ([]LedgerJournal, error)
 	AttachmentReader    *EvidenceReader
 	OnLedgerConfirmed   func(shopID string)
 }
@@ -67,6 +69,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 		}
 		if h.OriginalAdjustment != nil {
 			routes.GET("/jobs/:id/documents/:document_id/adjustment-check", h.adjustmentCheck)
+		}
+		if h.OriginalPayment != nil && h.PaymentJournals != nil {
+			routes.GET("/jobs/:id/documents/:document_id/payment-check", h.paymentCheck)
 		}
 	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {

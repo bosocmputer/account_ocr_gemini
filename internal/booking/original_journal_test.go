@@ -17,7 +17,7 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	s, ctx := testStore(t)
 	job := submitFixture(t, ctx, s, "shop-a", time.Now())
 	evidence := Evidence{ID: "evidence-related", Source: job.Source}
-	for i, kind := range []string{"ใบลดหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย"} {
+	for i, kind := range []string{"ใบลดหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย", "หลักฐานการโอนเงิน"} {
 		page := fixtureExtractedPage()
 		page.Fields["document_type"] = Observed{State: ObservationFound, Text: kind}
 		page.Fields["document_number"] = Observed{State: ObservationFound, Text: fmt.Sprintf("RELATED-%d", i+1)}
@@ -26,6 +26,12 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 		if i == 0 {
 			for key, value := range map[string]string{"original_invoice_number": "INV-๑๒๓", "original_taxable_base": "๑,๐๐๐.๐๐", "corrected_taxable_base": "๘๐๐.๐๐",
 				"adjustment_base": "๒๐๐.๐๐", "adjustment_vat": "๑๔.๐๐", "adjustment_total": "๒๑๔.๐๐"} {
+				page.Fields[key] = Observed{State: ObservationFound, Text: value}
+			}
+		}
+		if i == 2 {
+			for key, value := range map[string]string{"document_date": "30/11/2569", "payment_reference": "TRX-๑๒๓", "payment_invoice_number": "INV-123",
+				"paid_amount": "๑,๐๔๐.๐๐", "total": "1,070.00"} {
 				page.Fields[key] = Observed{State: ObservationFound, Text: value}
 			}
 		}
@@ -57,23 +63,29 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 		}
 	}
 	run()
-	grouped, err := s.SetGrouping(ctx, "shop-a", job.ID, 0, [][]int{{1}, {2}}, time.Now())
+	grouped, err := s.SetGrouping(ctx, "shop-a", job.ID, 0, [][]int{{1}, {2}, {3}}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	run()
 	run()
-	first, second := grouped.Grouping.Documents[0].ID, grouped.Grouping.Documents[1].ID
+	run()
+	first, second, third := grouped.Grouping.Documents[0].ID, grouped.Grouping.Documents[1].ID, grouped.Grouping.Documents[2].ID
 
 	ledger := s.jobs.Database().Collection("fixture_ledger")
 	now := time.Now().UTC().Truncate(time.Millisecond)
+	paymentDate := time.Date(2026, 11, 29, 17, 0, 0, 0, time.UTC)
 	for _, row := range []bson.M{
-		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV",
+		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": paymentDate.AddDate(0, 0, -3), "updatedat": now, "bookcode": "PV",
+			"debtaccounttype": 1, "creditor": bson.M{"code": "V17"},
 			"vats": bson.A{bson.M{"vatdocno": "INV-123", "vatbase": 1000.0, "vatamount": 70.0}}},
 		{"shopid": "shop-a", "guidfixed": "journal-c", "docno": "PV-101", "docdate": now, "updatedat": now, "bookcode": "PV",
 			"taxes": bson.A{bson.M{"taxdocno": "RELATED-2", "details": bson.A{bson.M{"taxbase": 1000.0, "taxamount": 30.0}}}}},
 		{"shopid": "shop-a", "guidfixed": "pending-journal", "docno": "PV-102", "docdate": now, "updatedat": now, "bookcode": "PV", "documentref": "original-group"},
 		{"shopid": "shop-b", "guidfixed": "journal-b", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV"},
+		{"shopid": "shop-a", "guidfixed": "payment-journal", "docno": "PV-103", "docdate": paymentDate, "exdocrefno": "TRX-123",
+			"debtaccounttype": 1, "creditor": bson.M{"code": "V17"},
+			"journaldetail": bson.A{bson.M{"debitamount": 1040.0}, bson.M{"creditamount": 1040.0}}},
 	} {
 		if _, err := ledger.InsertOne(ctx, row); err != nil {
 			t.Fatal(err)
@@ -96,6 +108,8 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 		}, Ledger: NewJournalReader(ledger).FindByNumber, OriginalLedger: NewJournalReader(ledger).FindByID,
 		OriginalWithholding: NewJournalReader(ledger).FindWithholdingByID,
 		OriginalAdjustment:  NewJournalReader(ledger).FindAdjustmentByID,
+		OriginalPayment:     NewJournalReader(ledger).FindPaymentOriginalByID,
+		PaymentJournals:     NewJournalReader(ledger).FindPaymentJournals,
 	}.Register(router.Group("/billscan/api/v1/booking"))
 
 	path := func(doc string) string { return "/jobs/" + job.ID + "/documents/" + doc }
@@ -146,6 +160,18 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	if err := json.Unmarshal(preview.Body.Bytes(), &amounts); preview.Code != http.StatusOK || err != nil || amounts.Status != "consistent" || amounts.Amounts == nil || amounts.Amounts.Total != 21400 {
 		t.Fatalf("did not use the linked invoice and selected page's adjustment: %d %s %v", preview.Code, preview.Body, err)
 	}
+	paymentPath := path(third) + "/payment-check?shopid=shop-a&link_revision=1"
+	if beforeLink := requestBooking(router, "GET", paymentPath, "accountant", ""); beforeLink.Code != http.StatusConflict {
+		t.Fatalf("could check payment without a linked invoice: %d %s", beforeLink.Code, beforeLink.Body)
+	}
+	selectJournal(third, "journal-a", "PV-100", 0, http.StatusOK)
+	paymentResponse := requestBooking(router, "GET", paymentPath, "accountant", "")
+	var payment paymentCheck
+	if err := json.Unmarshal(paymentResponse.Body.Bytes(), &payment); paymentResponse.Code != http.StatusOK || err != nil ||
+		payment.Status != "matched_journal" || payment.Match == nil || payment.Match.ID != "payment-journal" ||
+		payment.Document == nil || payment.Document.Amount == nil || *payment.Document.Amount != 104000 {
+		t.Fatalf("did not use the selected proof and the posted payment: %d %s %v", paymentResponse.Code, paymentResponse.Body, err)
+	}
 	certificate := read(second)
 	if certificate.Status != "select_original" || certificate.NextAction != "review_withholding_evidence" || certificate.Original != nil {
 		t.Fatalf("second document inherited a link or wrong action: %+v", certificate)
@@ -175,6 +201,9 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	}
 	if stale := requestBooking(router, "GET", adjustmentPath, "accountant", ""); stale.Code != http.StatusConflict {
 		t.Fatalf("stale journal produced an adjustment preview: %d %s", stale.Code, stale.Body)
+	}
+	if stale := requestBooking(router, "GET", paymentPath, "accountant", ""); stale.Code != http.StatusConflict {
+		t.Fatalf("stale invoice produced a payment preview: %d %s", stale.Code, stale.Body)
 	}
 	selectJournal(first, "journal-a", "PV-100", 1, http.StatusOK)
 	if renewed := read(first); renewed.Status != "linked" || renewed.Original.Revision != 2 {
