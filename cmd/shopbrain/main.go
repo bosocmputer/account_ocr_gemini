@@ -36,6 +36,8 @@ func main() {
 	minConsFmt := flag.Float64("min-consistency-format", def.MinConsistencyFormat, "same bar for L4 (docformat + book)")
 	holdout := flag.String("holdout-cutoff", "", "report aggregate booking evaluation candidates at a Bangkok date (YYYY-MM-DD); writes no files")
 	evaluate := flag.String("evaluate-holdout", "", "measure the booking flow against a reviewed JSON manifest")
+	capture := flag.String("capture-holdout", "", "record live results in this new private JSON file; use with -evaluate-holdout and the original review manifest")
+	replay := flag.String("replay-holdout", "", "score this capture offline; use with -evaluate-holdout and the reviewed manifest")
 	prepare := flag.String("prepare-holdout", "", "write private originals and review labels to a new directory without calling Gemini")
 	pageLimit := flag.Int("holdout-pages", 0, "maximum original pages to prepare or Gemini OCR calls to make")
 	holdoutDocuments := flag.Int("holdout-documents-per-shop", 2, "maximum documents to prepare per shop")
@@ -44,6 +46,18 @@ func main() {
 	serve := flag.String("serve", "", "instead of writing files, serve only the shop-brain HTTP routes on this address (e.g. :18299) for testing; needs MAIN_API_URL")
 	flag.Parse()
 
+	if (*capture != "" || *replay != "") && *evaluate == "" {
+		log.Fatal("-capture-holdout and -replay-holdout require -evaluate-holdout")
+	}
+	if *replay != "" {
+		if *capture != "" || *serve != "" || *shops != "" || *holdout != "" || *prepare != "" || *pageLimit != 0 || *proposalLimit != 0 {
+			log.Fatal("-replay-holdout uses the scope and budget already stored in the capture")
+		}
+		if err := replayHoldout(*evaluate, *replay); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *serve == "" && *shops == "" && *evaluate == "" {
 		flag.Usage()
 		os.Exit(2)
@@ -77,7 +91,7 @@ func main() {
 	defer storage.CloseMongoDB()
 
 	if *evaluate != "" {
-		if err := runBookingEvaluation(*evaluate, *pageLimit, *proposalLimit); err != nil {
+		if err := runBookingEvaluation(*evaluate, *capture, *pageLimit, *proposalLimit); err != nil {
 			log.Fatal(err)
 		}
 		return

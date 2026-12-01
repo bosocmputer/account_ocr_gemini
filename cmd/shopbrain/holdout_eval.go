@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +36,10 @@ type evaluationManifest struct {
 const maxEvaluationManifestBytes = 4 << 20
 
 func readEvaluationManifest(input io.Reader) (evaluationManifest, error) {
+	return readEvaluationScope(input, true)
+}
+
+func readEvaluationScope(input io.Reader, reviewed bool) (evaluationManifest, error) {
 	var manifest evaluationManifest
 	limited := &io.LimitedReader{R: input, N: maxEvaluationManifestBytes + 1}
 	decoder := json.NewDecoder(limited)
@@ -50,13 +55,18 @@ func readEvaluationManifest(input io.Reader) (evaluationManifest, error) {
 		}
 		shops[shop.ID] = true
 		seen := make(map[string]bool)
-		for n, doc := range shop.Documents {
-			hasOCRLabel := false
-			for _, page := range doc.Label.Pages {
-				hasOCRLabel = hasOCRLabel || len(page) > 0
+		for n := range shop.Documents {
+			doc := &shop.Documents[n]
+			if doc.GroupID == "" || seen[doc.GroupID] || len(doc.FileSHA256) == 0 {
+				return manifest, fmt.Errorf("shop %d document %d requires a unique group and original file hashes", shopIndex+1, n+1)
 			}
-			if doc.GroupID == "" || seen[doc.GroupID] || len(doc.FileSHA256) == 0 || !hasOCRLabel || doc.Label.State == "" {
-				return manifest, fmt.Errorf("shop %d document %d requires a unique group, approved file hashes, OCR labels and an expected draft state", shopIndex+1, n+1)
+			if reviewed {
+				hasOCRLabel := slices.ContainsFunc(doc.Label.Pages, func(page map[string]booking.Observed) bool { return len(page) > 0 })
+				if !hasOCRLabel || doc.Label.State == "" {
+					return manifest, fmt.Errorf("shop %d document %d requires reviewed OCR labels and an expected draft state", shopIndex+1, n+1)
+				}
+			} else {
+				doc.Label = booking.HoldoutLabel{}
 			}
 			seen[doc.GroupID] = true
 			for _, hash := range doc.FileSHA256 {
@@ -69,16 +79,30 @@ func readEvaluationManifest(input io.Reader) (evaluationManifest, error) {
 	return manifest, nil
 }
 
-func runBookingEvaluation(path string, pageLimit, proposalLimit int) error {
+func openEvaluationScope(path string, reviewed bool) (evaluationManifest, error) {
 	if filepath.Ext(path) != ".json" {
-		return fmt.Errorf("use a reviewed JSON evaluation manifest")
+		return evaluationManifest{}, fmt.Errorf("use a JSON evaluation manifest")
 	}
 	input, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("evaluation manifest unavailable")
+		return evaluationManifest{}, fmt.Errorf("evaluation manifest unavailable")
 	}
 	defer input.Close()
-	manifest, err := readEvaluationManifest(input)
+	return readEvaluationScope(input, reviewed)
+}
+
+const holdoutBasis = "frozen_journal_history_current_chart_no_custom_rules"
+
+type holdoutResult struct {
+	Model    string                `json:"model"`
+	Basis    string                `json:"basis"`
+	PageCap  int                   `json:"page_cap"`
+	DraftCap int                   `json:"fallback_cap"`
+	Metrics  booking.HoldoutReport `json:"metrics"`
+}
+
+func runBookingEvaluation(path, capturePath string, pageLimit, proposalLimit int) error {
+	manifest, err := openEvaluationScope(path, capturePath == "")
 	if err != nil {
 		return err
 	}
@@ -122,6 +146,20 @@ func runBookingEvaluation(path string, pageLimit, proposalLimit int) error {
 			})
 		}
 	}
+	var captureFile *os.File
+	captureSaved := false
+	if capturePath != "" {
+		captureFile, err = openNewHoldoutCapture(capturePath)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			captureFile.Close()
+			if !captureSaved {
+				os.Remove(capturePath)
+			}
+		}()
+	}
 	gemini, err := booking.NewGeminiOCR(ctx, key, model)
 	if err != nil {
 		return fmt.Errorf("evaluation Gemini client unavailable")
@@ -136,14 +174,21 @@ func runBookingEvaluation(path string, pageLimit, proposalLimit int) error {
 			},
 		},
 	}
+	capture := holdoutCapture{Version: holdoutCaptureVersion, Scope: manifest}
+	if captureFile != nil {
+		evaluator.Observe = func(outcome booking.HoldoutObservation) { capture.Outcomes = append(capture.Outcomes, outcome) }
+	}
 	report, err := evaluator.Run(ctx, cases, booking.HoldoutLimits{Pages: pageLimit, Proposals: proposalLimit})
-	if writeErr := json.NewEncoder(os.Stdout).Encode(struct {
-		Model    string                `json:"model"`
-		Basis    string                `json:"basis"`
-		PageCap  int                   `json:"page_cap"`
-		DraftCap int                   `json:"fallback_cap"`
-		Metrics  booking.HoldoutReport `json:"metrics"`
-	}{model, "frozen_journal_history_current_chart_no_custom_rules", pageLimit, proposalLimit, report}); writeErr != nil {
+	result := holdoutResult{Model: model, Basis: holdoutBasis, PageCap: pageLimit, DraftCap: proposalLimit, Metrics: report}
+	if err == nil && captureFile != nil {
+		capture.Result = result
+		capture.Result.Metrics.Shops = nil
+		if json.NewEncoder(captureFile).Encode(capture) != nil || captureFile.Sync() != nil {
+			return fmt.Errorf("writing private evaluation capture failed")
+		}
+		captureSaved = true
+	}
+	if writeErr := json.NewEncoder(os.Stdout).Encode(result); writeErr != nil {
 		return fmt.Errorf("writing evaluation metrics failed")
 	}
 	return err

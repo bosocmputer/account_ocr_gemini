@@ -99,6 +99,22 @@ func InspectHoldoutFile(ctx context.Context, data []byte) (HoldoutFileInfo, erro
 type HoldoutEvaluator struct {
 	Extract func(context.Context, Media) (ExtractedPage, error)
 	Drafts  DraftService
+	Observe func(HoldoutObservation)
+}
+
+// HoldoutObservation contains the generated facts needed to score a single
+// case later. It omits original files, storage links and draft references.
+type HoldoutObservation struct {
+	ShopID    string                  `json:"shop_id"`
+	GroupID   string                  `json:"group_id"`
+	PageCount int                     `json:"page_count"`
+	Pages     []map[string]Observed   `json:"pages,omitempty"`
+	State     string                  `json:"state,omitempty"`
+	Source    string                  `json:"advice_source,omitempty"`
+	Lines     []shopbrain.BookingLine `json:"lines,omitempty"`
+	VAT       TaxReview               `json:"vat"`
+	WHT       TaxReview               `json:"withholding"`
+	Failure   string                  `json:"failure,omitempty"`
 }
 
 var errHoldoutProposalLimit = errors.New("holdout proposal budget exhausted")
@@ -126,30 +142,28 @@ func (e HoldoutEvaluator) Run(ctx context.Context, cases []HoldoutCase, limits H
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		shop := report.Shops[item.ShopID]
-		if shop == nil {
-			shop = &HoldoutShopReport{OCR: map[string]HoldoutScore{}, States: map[string]int{}, Sources: map[string]int{}, Failures: map[string]int{}}
-			report.Shops[item.ShopID] = shop
-		}
-		shop.Cases++
 		group := [2]string{item.ShopID, item.GroupID}
+		outcome := HoldoutObservation{ShopID: item.ShopID, GroupID: item.GroupID}
 		if usedGroups[group] {
-			shop.Failures["duplicate_source"]++
-			continue
+			outcome.Failure = "duplicate_source"
+		} else {
+			usedGroups[group] = true
+			if usedFiles[item.ShopID] == nil {
+				usedFiles[item.ShopID] = make(map[string]bool)
+			}
+			outcome.Failure = e.evaluate(ctx, item, &report, &outcome, usedFiles[item.ShopID], limits.Pages-report.OCRRequests)
 		}
-		usedGroups[group] = true
-		if usedFiles[item.ShopID] == nil {
-			usedFiles[item.ShopID] = make(map[string]bool)
+		if err := report.Score(outcome, item.Label); err != nil {
+			return report, err
 		}
-		code := e.evaluate(ctx, item, &report, shop, usedFiles[item.ShopID], limits.Pages-report.OCRRequests)
-		if code != "" {
-			shop.Failures[code]++
+		if e.Observe != nil {
+			e.Observe(outcome)
 		}
 	}
 	return report, ctx.Err()
 }
 
-func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report *HoldoutReport, shop *HoldoutShopReport, usedFiles map[string]bool, remaining int) string {
+func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report *HoldoutReport, outcome *HoldoutObservation, usedFiles map[string]bool, remaining int) string {
 	if item.ShopID == "" || item.GroupID == "" || (len(item.Files) == 0 && item.LoadFiles == nil) {
 		return "invalid_case"
 	}
@@ -197,12 +211,14 @@ func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report
 	if !validHoldoutLabel(item.Label, count) {
 		return "review_labels"
 	}
+	outcome.PageCount = count
 	maps.Copy(usedFiles, digests)
 	pages := make([]ExtractedPage, 0, count)
 	draft := Draft{Source: Source{ShopID: item.ShopID, GroupID: item.GroupID}}
 	defer func() {
-		shop.scoreOCR(item.Label.Pages, pages)
-		shop.scoreDraft(item.Label, draft)
+		outcome.State, outcome.Source = draft.State, draft.Advice.Source
+		outcome.Lines = draft.Advice.Lines
+		outcome.VAT, outcome.WHT = draft.VAT, draft.WHT
 	}()
 	for _, file := range files {
 		for n := 1; n <= file.count; n++ {
@@ -219,6 +235,7 @@ func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report
 			report.OCROutputTokens += int64(read.OutputTokens)
 			report.OCRTotalTokens += int64(read.TotalTokens)
 			pages = append(pages, read)
+			outcome.Pages = append(outcome.Pages, read.Fields)
 		}
 	}
 	bill, facts, err := readBillFromPages(item.GroupID, len(pages), func(index int) (ExtractedPage, error) {
@@ -234,6 +251,32 @@ func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report
 		return "draft_failed"
 	}
 	return ""
+}
+
+// Score uses the same denominators for fresh and previously captured results.
+// Failures after source preflight still count against the reviewed labels.
+func (r *HoldoutReport) Score(outcome HoldoutObservation, label HoldoutLabel) error {
+	if outcome.PageCount < len(outcome.Pages) || (outcome.Failure == "" && (outcome.PageCount == 0 || outcome.PageCount != len(outcome.Pages))) ||
+		(outcome.PageCount > 0 && !validHoldoutLabel(label, outcome.PageCount)) {
+		return ErrInput
+	}
+	if r.Shops == nil {
+		r.Shops = make(map[string]*HoldoutShopReport)
+	}
+	shop := r.Shops[outcome.ShopID]
+	if shop == nil {
+		shop = &HoldoutShopReport{OCR: map[string]HoldoutScore{}, States: map[string]int{}, Sources: map[string]int{}, Failures: map[string]int{}}
+		r.Shops[outcome.ShopID] = shop
+	}
+	shop.Cases++
+	if outcome.Failure != "" {
+		shop.Failures[outcome.Failure]++
+	}
+	if outcome.PageCount > 0 {
+		shop.scoreOCR(label.Pages, outcome.Pages)
+		shop.scoreDraft(label, outcome)
+	}
+	return nil
 }
 
 func validHoldoutLabel(label HoldoutLabel, pageCount int) bool {
@@ -259,12 +302,12 @@ func validHoldoutLabel(label HoldoutLabel, pageCount int) bool {
 	return linesOK && (label.ReviewMilliseconds == nil || *label.ReviewMilliseconds >= 0)
 }
 
-func (s *HoldoutShopReport) scoreOCR(labels []map[string]Observed, pages []ExtractedPage) {
+func (s *HoldoutShopReport) scoreOCR(labels, pages []map[string]Observed) {
 	for n, fields := range labels {
 		for name, want := range fields {
 			var got Observed
 			if n < len(pages) {
-				got = pages[n].Fields[name]
+				got = pages[n][name]
 			}
 			score := s.OCR[name]
 			score.add(holdoutOCRMatch(name, want, got))
@@ -295,16 +338,16 @@ func holdoutOCRMatch(name string, want, got Observed) bool {
 	}
 }
 
-func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft Draft) {
+func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservation) {
 	if draft.State != "" {
 		s.States[draft.State]++
 	}
-	if draft.Advice.Source != "" {
-		s.Sources[draft.Advice.Source]++
+	if draft.Source != "" {
+		s.Sources[draft.Source]++
 	}
 	if len(label.Lines) > 0 {
 		want, _ := holdoutLineTotals(label.Lines)
-		got, valid := holdoutLineTotals(draft.Advice.Lines)
+		got, valid := holdoutLineTotals(draft.Lines)
 		accounts := valid && len(want) == len(got)
 		for key := range want {
 			if _, ok := got[key]; !ok {
