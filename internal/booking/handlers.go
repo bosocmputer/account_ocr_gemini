@@ -33,6 +33,7 @@ type Handlers struct {
 	ReviewAccounts    func(context.Context, string) ([]shopbrain.Account, error)
 	Ledger            func(context.Context, string, string) ([]LedgerJournal, error)
 	OriginalLedger    func(context.Context, string, string) (LedgerJournal, error)
+	AttachmentReader  *EvidenceReader
 	OnLedgerConfirmed func(shopID string)
 }
 
@@ -55,6 +56,10 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	}
 	if h.ReviewActor != nil && h.OriginalLedger != nil {
 		routes.PUT("/jobs/:id/documents/:document_id/original-journal", h.linkOriginalJournal)
+		if h.AttachmentReader != nil {
+			routes.GET("/jobs/:id/documents/:document_id/attachment-files", h.attachmentFiles)
+			routes.GET("/jobs/:id/documents/:document_id/attachment-files/:file", h.attachmentDownload)
+		}
 	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {
 		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
@@ -389,6 +394,8 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusConflict, "original_journal_unverified"
 	case errors.Is(err, ErrRelatedActionRequired):
 		code, message = http.StatusConflict, "related_action_required"
+	case errors.Is(err, ErrAttachmentUnavailable):
+		code, message = http.StatusConflict, "attachment_unavailable"
 	}
 	c.JSON(code, gin.H{"error": message})
 }

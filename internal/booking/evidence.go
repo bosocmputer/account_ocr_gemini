@@ -157,9 +157,8 @@ func (r EvidenceReader) readFile(ctx context.Context, source Source, file BlobPa
 	if err != nil {
 		return evidenceFileIssue(ref, err)
 	}
-	sum := sha256.Sum256(media.Data)
-	contentID := hex.EncodeToString(sum[:])
-	fileKey := evidenceKey(source.ShopID, source.GroupID, source.Version, strconv.Itoa(fileNumber))
+	contentID := fileDigest(media.Data)
+	fileKey := sourceFileKey(source, fileNumber)
 	if err := r.Store.pinFile(ctx, source.ShopID, fileKey, contentID); errors.Is(err, ErrSourceChanged) {
 		return nil, &ProcessingError{Code: "source_changed"}
 	} else if err != nil {
@@ -263,21 +262,30 @@ func (s *Store) putPage(ctx context.Context, shopID, id string, page ExtractedPa
 	return insertMissing(ctx, s.pageCollection(), id, storedPage{ID: id, ShopID: shopID, ExtractedPage: page})
 }
 
+func sourceFileKey(source Source, fileNumber int) string {
+	return evidenceKey(source.ShopID, source.GroupID, source.Version, strconv.Itoa(fileNumber))
+}
+
+func fileDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Store) pinFile(ctx context.Context, shopID, id, digest string) error {
 	files := s.jobs.Database().Collection("booking_ocr_files")
 	if err := insertMissing(ctx, files, id, bson.M{"_id": id, "shopid": shopID, "digest": digest}); err != nil {
 		return err
 	}
-	var pinned struct {
-		Digest string `bson:"digest"`
-	}
-	if err := files.FindOne(ctx, bson.M{"_id": id, "shopid": shopID}).Decode(&pinned); err != nil {
-		return err
-	}
-	if pinned.Digest != digest {
+	return s.verifyFilePin(ctx, shopID, id, digest)
+}
+
+func (s *Store) verifyFilePin(ctx context.Context, shopID, id, digest string) error {
+	files := s.jobs.Database().Collection("booking_ocr_files")
+	err := files.FindOne(ctx, bson.M{"_id": id, "shopid": shopID, "digest": digest}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
 		return ErrSourceChanged
 	}
-	return nil
+	return err
 }
 
 func insertMissing(ctx context.Context, collection *mongo.Collection, id string, document any) error {

@@ -113,21 +113,25 @@ func openMediaPages(ctx context.Context, source Media) (mediaPages, error) {
 				return Media{}, err
 			}
 			defer os.Remove(out)
-			f, err := os.Open(out)
-			if err != nil {
-				return Media{}, &ProcessingError{Code: "pdf_page_unreadable"}
-			}
-			defer f.Close()
-			data, err := io.ReadAll(io.LimitReader(f, maxMediaBytes+1))
-			if err != nil || len(data) == 0 {
-				return Media{}, &ProcessingError{Code: "pdf_page_unreadable"}
-			}
-			if len(data) > maxMediaBytes {
-				return Media{}, &ProcessingError{Code: "pdf_page_too_large"}
-			}
-			return Media{Type: source.Type, Data: data}, nil
+			return readPDFFile(out)
 		},
 	}, nil
+}
+
+func readPDFFile(path string) (Media, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return Media{}, &ProcessingError{Code: "pdf_page_unreadable"}
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxMediaBytes+1))
+	if err != nil || len(data) == 0 {
+		return Media{}, &ProcessingError{Code: "pdf_page_unreadable"}
+	}
+	if len(data) > maxMediaBytes {
+		return Media{}, &ProcessingError{Code: "pdf_page_too_large"}
+	}
+	return Media{Type: "application/pdf", Data: data}, nil
 }
 
 func pdfPageCount(ctx context.Context, filename string) (int, error) {

@@ -37,6 +37,7 @@ type RelatedDocument struct {
 	NextAction string               `json:"next_action"`
 	Status     string               `json:"status"`
 	CanLink    bool                 `json:"can_link"`
+	CanExport  bool                 `json:"can_export,omitempty"`
 	Original   *OriginalJournalLink `json:"original_journal,omitempty"`
 }
 
@@ -109,7 +110,7 @@ func (h Handlers) linkOriginalJournal(c *gin.Context) {
 	}
 	prior := job.OriginalJournals[draft.DocumentID]
 	if prior.sameJournal(current) {
-		c.JSON(http.StatusOK, relatedDocumentView(draft, true, "linked", &prior))
+		c.JSON(http.StatusOK, h.relatedDocumentView(draft, true, "linked", &prior))
 		return
 	}
 	if prior.Revision != *req.ExpectedLinkRevision {
@@ -126,7 +127,7 @@ func (h Handlers) linkOriginalJournal(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, relatedDocumentView(draft, true, "linked", &current))
+	c.JSON(http.StatusOK, h.relatedDocumentView(draft, true, "linked", &current))
 }
 
 func (s *Store) setOriginalJournal(ctx context.Context, job Job, draft Draft, link OriginalJournalLink) error {
@@ -195,8 +196,9 @@ func (link OriginalJournalLink) sameJournal(current OriginalJournalLink) bool {
 		link.Date.Equal(current.Date) && link.VersionAt.Equal(current.VersionAt)
 }
 
-func relatedDocumentView(draft Draft, canLink bool, status string, original *OriginalJournalLink) *RelatedDocument {
-	return &RelatedDocument{NextAction: relatedAction(draft.DocumentType), CanLink: canLink, Status: status, Original: original}
+func (h Handlers) relatedDocumentView(draft Draft, canLink bool, status string, original *OriginalJournalLink) *RelatedDocument {
+	return &RelatedDocument{NextAction: relatedAction(draft.DocumentType), CanLink: canLink, Status: status, Original: original,
+		CanExport: canLink && status == "linked" && h.AttachmentReader != nil}
 }
 
 func (h Handlers) presentRelatedDocument(ctx context.Context, job Job, draft *Draft) {
@@ -206,7 +208,7 @@ func (h Handlers) presentRelatedDocument(ctx context.Context, job Job, draft *Dr
 	canLink := h.ReviewActor != nil && canLinkOriginal(job, *draft)
 	link, ok := job.OriginalJournals[draft.DocumentID]
 	if !ok {
-		draft.RelatedDocument = relatedDocumentView(*draft, canLink, "select_original", nil)
+		draft.RelatedDocument = h.relatedDocumentView(*draft, canLink, "select_original", nil)
 		return
 	}
 	current, err := h.currentOriginalJournal(ctx, job.Source.ShopID, link.ID)
@@ -221,5 +223,5 @@ func (h Handlers) presentRelatedDocument(ctx context.Context, job Job, draft *Dr
 	case !link.sameJournal(current):
 		status = "original_changed"
 	}
-	draft.RelatedDocument = relatedDocumentView(*draft, canLink, status, &link)
+	draft.RelatedDocument = h.relatedDocumentView(*draft, canLink, status, &link)
 }
