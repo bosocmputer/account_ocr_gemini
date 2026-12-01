@@ -26,6 +26,35 @@ func TestPrepareHoldoutPrefersUncoveredCases(t *testing.T) {
 	}
 }
 
+func TestHoldoutAdjustmentFormatsDistinguishCreditAndDebitNotes(t *testing.T) {
+	formats := adjustmentHoldoutFormats([]shopbrain.Template{
+		{DocCode: "CN", DocFormat: "CN-YY-####", Description: "รับคืนสินค้า / ใบลดหนี้"},
+		{DocCode: "DN", DocFormat: "DN-YY-####", Description: "Debit\tNote"},
+		{DocCode: "BOTH", Description: "ใบลดหนี้ / ใบเพิ่มหนี้"},
+		{DocCode: "SHARED", Description: "ใบลดหนี้"},
+		{DocCode: "SHARED", Description: "ใบเพิ่มหนี้"},
+		{DocCode: "INV", Description: "ใบแจ้งหนี้"},
+	})
+	if formats["CN"] != "credit_note" || formats["DN"] != "debit_note" || formats["INV"] != "" ||
+		formats["BOTH"] != "" || formats["SHARED"] != "" || formats["CN-YY-####"] != "" {
+		t.Fatalf("adjustments must be matched by unambiguous document format code: %v", formats)
+	}
+}
+
+func TestHoldoutFindsAdjustmentInGenericJournalDescriptions(t *testing.T) {
+	for _, tc := range []struct{ format, journal, name, want string }{
+		{"", "บันทึกใบลดหนี้รับคืนสินค้า", "scan.pdf", holdoutCreditNote},
+		{"", "", "debit_note_001.pdf", holdoutDebitNote},
+		{holdoutCreditNote, "บันทึกใบเพิ่มหนี้", "scan.pdf", ""},
+		{"", "เอกสารประกอบ", "ใบลดหนี้-ใบเพิ่มหนี้.pdf", ""},
+		{"", "บันทึกการซื้อ", "invoice.pdf", ""},
+	} {
+		if got := adjustmentHoldoutKind(tc.format, tc.journal, tc.name); got != tc.want {
+			t.Fatalf("expected %q, got %q for the adjustment metadata", tc.want, got)
+		}
+	}
+}
+
 func TestPrepareHoldoutKeepsPrivateSourcesAndRequiresIndependentLabels(t *testing.T) {
 	original := []byte{0xFF, 0xD8, 0xFF, 0xE0}
 	info, err := booking.InspectHoldoutFile(context.Background(), original)

@@ -17,14 +17,16 @@ import (
 )
 
 type holdoutPreparation struct {
-	Shop       int            `json:"shop_number"`
-	Candidates int            `json:"candidate_groups"`
-	Resolved   int            `json:"scoped_groups"`
-	Checked    int            `json:"download_checks"`
-	Selected   int            `json:"documents_for_review"`
-	Pages      int            `json:"pages_for_review"`
-	Coverage   map[string]int `json:"candidate_categories"`
-	Skipped    map[string]int `json:"skipped_download_checks"`
+	Shop            int            `json:"shop_number"`
+	Candidates      int            `json:"candidate_groups"`
+	Resolved        int            `json:"scoped_groups"`
+	Checked         int            `json:"download_checks"`
+	Selected        int            `json:"documents_for_review"`
+	Pages           int            `json:"pages_for_review"`
+	AdjustmentHints map[string]int `json:"adjustment_metadata_matches"`
+	Adjustments     map[string]int `json:"eligible_adjustment_groups"`
+	Coverage        map[string]int `json:"candidate_categories"`
+	Skipped         map[string]int `json:"skipped_download_checks"`
 }
 
 type candidateForReview struct {
@@ -49,7 +51,7 @@ func holdoutCatalog() (*booking.Catalog, error) {
 	return booking.NewCatalog(storage.GetMongoDB().Collection(collection), host), nil
 }
 
-func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, perShop, checks int) error {
+func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, perShop, checks int, kind string) error {
 	catalog, err := holdoutCatalog()
 	if err != nil {
 		return err
@@ -81,7 +83,7 @@ func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, pe
 		if pages%remainingShops != 0 {
 			allocation++
 		}
-		shop, report, err := prepareReviewShop(ctx, out, catalog, fetcher, shopID, cutoff, index+1, allocation, perShop, checks)
+		shop, report, err := prepareReviewShop(ctx, out, catalog, fetcher, shopID, cutoff, index+1, allocation, perShop, checks, kind)
 		if err != nil {
 			return err
 		}
@@ -109,29 +111,35 @@ func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, pe
 	return nil
 }
 
-func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog, fetcher *booking.BlobFetcher, shopID string, cutoff time.Time, order, limit, perShop, checks int) (evaluationShop, holdoutPreparation, error) {
+func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog, fetcher *booking.BlobFetcher, shopID string, cutoff time.Time, order, limit, perShop, checks int, kind string) (evaluationShop, holdoutPreparation, error) {
 	sample := evaluationShop{ID: shopID, Cutoff: cutoff.Format(time.DateOnly)}
-	report := holdoutPreparation{Shop: order, Coverage: map[string]int{}, Skipped: map[string]int{}}
+	report := holdoutPreparation{Shop: order, AdjustmentHints: map[string]int{}, Adjustments: map[string]int{}, Coverage: map[string]int{}, Skipped: map[string]int{}}
 	journals, groups, decodeErrors, err := shopbrain.LoadJournals(ctx, shopID)
 	if err != nil || decodeErrors != 0 {
 		return sample, report, fmt.Errorf("shop %d: could not read complete journal and document metadata", order)
 	}
 	selection := shopbrain.SelectBookingHoldout(journals, groups, cutoff)
 	report.Candidates = len(selection.Documents)
-	master, _, err := shopbrain.LoadMaster(ctx, shopID)
-	if err != nil {
+	master, masterErrors, err := shopbrain.LoadMaster(ctx, shopID)
+	if err != nil || masterErrors != 0 {
 		return sample, report, fmt.Errorf("shop %d: could not read document formats", order)
 	}
-	adjustments := make(map[string]bool)
-	for _, format := range master.Templates {
-		label := strings.ToLower(format.Description)
-		if strings.Contains(label, "ใบลดหนี้") || strings.Contains(label, "ใบเพิ่มหนี้") ||
-			strings.Contains(label, "credit note") || strings.Contains(label, "debit note") {
-			adjustments[format.DocCode] = true
-		}
-	}
+	formats := adjustmentHoldoutFormats(master.Templates)
+	adjustments := make(map[string]string)
 	ids := make([]string, 0, len(selection.Documents))
 	for _, journal := range selection.Documents {
+		metadata := []string{journal.AccountDescription}
+		for _, ref := range groups[journal.DocumentRef].ImageReferences {
+			metadata = append(metadata, ref.Name)
+		}
+		adjustment := adjustmentHoldoutKind(formats[journal.DocFormat], metadata...)
+		if adjustment != "" {
+			adjustments[journal.DocumentRef] = adjustment
+			report.AdjustmentHints[adjustment]++
+		}
+		if kind != "" && adjustment == "" {
+			continue
+		}
 		ids = append(ids, journal.DocumentRef)
 	}
 	resolved, err := catalog.Resolve(ctx, shopID, ids)
@@ -144,6 +152,13 @@ func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog
 		if _, ok := resolved[journal.DocumentRef]; !ok {
 			continue
 		}
+		adjustment := adjustments[journal.DocumentRef]
+		if adjustment != "" {
+			report.Adjustments[adjustment]++
+		}
+		if kind != "" && kind != adjustment {
+			continue
+		}
 		traits := shopbrain.HoldoutTraits(journal, groups[journal.DocumentRef])
 		tags := []string{traits.Direction, traits.FileType}
 		if traits.HasVAT {
@@ -154,8 +169,8 @@ func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog
 		if traits.HasWHT {
 			tags = append(tags, "posted_withholding")
 		}
-		if adjustments[journal.DocFormat] {
-			tags = append(tags, "adjustment_format")
+		if adjustment != "" {
+			tags = append(tags, "adjustment_format", adjustment)
 		}
 		candidates = append(candidates, candidateForReview{journal, tags})
 	}
@@ -192,8 +207,45 @@ func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog
 	return sample, report, nil
 }
 
+const (
+	holdoutCreditNote = "credit_note"
+	holdoutDebitNote  = "debit_note"
+)
+
+func adjustmentHoldoutFormats(templates []shopbrain.Template) map[string]string {
+	formats := make(map[string]string)
+	for _, template := range templates {
+		if template.DocCode == "" {
+			continue
+		}
+		kind := adjustmentHoldoutKind("", template.Description)
+		if previous, found := formats[template.DocCode]; found && previous != kind {
+			kind = ""
+		}
+		formats[template.DocCode] = kind
+	}
+	return formats
+}
+
+var adjustmentNameSeparators = strings.NewReplacer("_", " ", "-", " ")
+
+// Metadata only picks documents for review. It never establishes a label.
+func adjustmentHoldoutKind(format string, metadata ...string) string {
+	label := strings.ToLower(strings.Join(strings.Fields(adjustmentNameSeparators.Replace(strings.Join(metadata, " / "))), " "))
+	credit := format == holdoutCreditNote || strings.Contains(label, "ใบลดหนี้") || strings.Contains(label, "credit note")
+	debit := format == holdoutDebitNote || strings.Contains(label, "ใบเพิ่มหนี้") || strings.Contains(label, "debit note")
+	switch {
+	case credit && !debit:
+		return holdoutCreditNote
+	case debit && !credit:
+		return holdoutDebitNote
+	default:
+		return ""
+	}
+}
+
 func nextHoldoutCandidate(candidates []candidateForReview, covered map[string]int) int {
-	priorities := map[string]int{"adjustment_format": 5, "posted_withholding": 4, "pdf": 4, "mixed": 3, "sale": 2, "purchase": 2, "image": 2, "posted_vat": 1, "no_posted_vat": 1}
+	priorities := map[string]int{holdoutCreditNote: 5, holdoutDebitNote: 5, "posted_withholding": 4, "pdf": 4, "mixed": 3, "sale": 2, "purchase": 2, "image": 2, "posted_vat": 1, "no_posted_vat": 1}
 	best, bestScore := 0, -1
 	for i, candidate := range candidates {
 		score := 0
