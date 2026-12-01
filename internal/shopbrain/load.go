@@ -1,6 +1,7 @@
 package shopbrain
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,30 +28,45 @@ var journalProj = proj(
 
 var groupProj = proj("guidfixed", "status", "imagereferences.imageuri", "imagereferences.documentimageguid", "imagereferences.name")
 
-type JournalLink struct {
-	DocNo   string
-	GroupID string
-}
-
 type JournalApproval struct {
 	JournalID string
 	VersionAt time.Time
 }
 
-// JournalApprovals returns the status of entries sent through the booking
-// workflow. An empty journal ID means posting has not yet been verified.
-type JournalApprovals func(context.Context, string) (map[JournalLink]JournalApproval, error)
+// JournalApprovals returns booking reservations keyed by journal number within
+// one shop. An empty journal ID means posting has not yet been verified.
+type JournalApprovals func(context.Context, string) (map[string]JournalApproval, error)
 
-func canLearnJournal(approvals map[JournalLink]JournalApproval, link JournalLink, journalID string, version time.Time) bool {
-	approval, tracked := approvals[link]
-	return !tracked || (approval.JournalID != "" && approval.JournalID == journalID && !version.Before(approval.VersionAt))
+type journalApprovalIndex struct {
+	byNumber map[string]JournalApproval
+	byID     map[string]time.Time
 }
 
-func journalApprovals(ctx context.Context, shopID string, read JournalApprovals) (map[JournalLink]JournalApproval, error) {
-	if read == nil {
-		return nil, nil
+func (a journalApprovalIndex) canLearn(number, id string, version time.Time) bool {
+	// A malformed or incomplete write may be missing its image reference.
+	// The reserved number still blocks it until the ledger record is verified.
+	if approval, tracked := a.byNumber[number]; tracked && (approval.JournalID == "" || approval.JournalID != id || version.Before(approval.VersionAt)) {
+		return false
 	}
-	return read(ctx, shopID)
+	// Checked versions also follow the same journal if it is renumbered later.
+	return !version.Before(a.byID[id])
+}
+
+func journalApprovals(ctx context.Context, shopID string, read JournalApprovals) (journalApprovalIndex, error) {
+	if read == nil {
+		return journalApprovalIndex{}, nil
+	}
+	marks, err := read(ctx, shopID)
+	if err != nil {
+		return journalApprovalIndex{}, err
+	}
+	index := journalApprovalIndex{byNumber: marks, byID: make(map[string]time.Time)}
+	for _, mark := range marks {
+		if mark.JournalID != "" && mark.VersionAt.After(index.byID[mark.JournalID]) {
+			index.byID[mark.JournalID] = mark.VersionAt
+		}
+	}
+	return index, nil
 }
 
 // LoadJournals reads the shop's live (not deleted) journals and its image
@@ -98,13 +114,13 @@ func readCanonicalJournals(ctx context.Context, ledger *mongo.Collection, shopID
 	// Read workflow state after the ledger snapshot. The reservation predates
 	// the GL write, and confirming a newer version cannot validate an older row.
 	journals = slices.DeleteFunc(journals, func(j Journal) bool {
-		return !canLearnJournal(approvals, JournalLink{j.DocNo, j.DocumentRef}, j.GuidFixed, journalVersionAt(j.UpdatedAt, j.CreatedAt, j.DocDate))
+		return !approvals.canLearn(j.DocNo, j.GuidFixed, journalVersionAt(j.UpdatedAt, j.CreatedAt, j.DocDate))
 	})
 	return journals, errs, nil
 }
 
-// LoadLedgerRevision reads only posting identities and timestamps. Deletions
-// change the active set, including when a row is deleted without an update.
+// LoadLedgerRevision reads posting identities, source links and dates.
+// Deletions change the active set even when the ledger does not set updatedat.
 func LoadLedgerRevision(ctx context.Context, shopID string, read JournalApprovals) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -129,28 +145,19 @@ func readJournalRevision(ctx context.Context, ledger *mongo.Collection, shopID s
 		return "", err
 	}
 	type version struct {
-		ID string
-		At int64
+		ID, Number, Group string
+		At, Date          int64
 	}
 	versions := make([]version, 0, len(rows))
 	for _, row := range rows {
 		at := journalVersionAt(row.UpdatedAt, row.CreatedAt, row.DocDate)
-		if canLearnJournal(approvals, JournalLink{row.DocNo, row.GroupID}, row.ID, at) {
-			versions = append(versions, version{ID: row.ID, At: at.UnixMilli()})
+		if approvals.canLearn(row.DocNo, row.ID, at) {
+			versions = append(versions, version{ID: row.ID, Number: row.DocNo, Group: row.GroupID, At: at.UnixMilli(), Date: row.DocDate.UnixMilli()})
 		}
 	}
 	slices.SortFunc(versions, func(a, b version) int {
-		if a.ID != b.ID {
-			return strings.Compare(a.ID, b.ID)
-		}
-		switch {
-		case a.At < b.At:
-			return -1
-		case a.At > b.At:
-			return 1
-		default:
-			return 0
-		}
+		return cmp.Or(strings.Compare(a.ID, b.ID), cmp.Compare(a.At, b.At), strings.Compare(a.Number, b.Number),
+			strings.Compare(a.Group, b.Group), cmp.Compare(a.Date, b.Date))
 	})
 	hash := sha256.New()
 	if err := json.NewEncoder(hash).Encode(struct {

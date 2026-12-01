@@ -111,7 +111,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		t.Fatalf("missing ledger should remain unconfirmed: %d %s", rec.Code, rec.Body)
 	}
 	waiting, err := s.JournalApprovals(ctx, "shop-a")
-	key := shopbrain.JournalLink{DocNo: journal.DocNo, GroupID: job.Source.GroupID}
+	key := journal.DocNo
 	if mark, found := waiting[key]; err != nil || !found || len(waiting) != 1 || mark.JournalID != "" {
 		t.Fatalf("incomplete attempt not fenced from learning: %+v, %v", waiting, err)
 	}
@@ -147,10 +147,16 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if err != nil || reopened.saveFor(draft.DocumentID) == nil || reopened.saveFor(draft.DocumentID).State != SaveReview || reopened.Events[len(reopened.Events)-1].Reason != "ledger_mismatch" {
 		t.Fatalf("mismatch was not checkpointed: %+v %v", reopened, err)
 	}
-	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.vatamount": 7.0}}); err != nil {
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.vatamount": 7.0}, "$unset": bson.M{"documentref": ""}}); err != nil {
 		t.Fatal(err)
 	}
 	reconcile := `{"shopid":"shop-a","action":"request_reconciliation","save_attempt_id":"` + attempt.ID + `"}`
+	if missingRef := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); missingRef.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("a ledger row without the reserved source was confirmed: %d %s", missingRef.Code, missingRef.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"documentref": job.Source.GroupID}}); err != nil {
+		t.Fatal(err)
+	}
 	final := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile)
 	var confirmed SaveAttempt
 	if err := json.Unmarshal(final.Body.Bytes(), &confirmed); final.Code != http.StatusOK || err != nil ||

@@ -33,9 +33,9 @@ func TestLearningUsesVerifiedJournalVersionsOnly(t *testing.T) {
 	master, _, _ := fixture()
 	groups := map[string]ImageGroup{"group-a": {GuidFixed: "group-a", ImageReferences: []rawImageRef{{DocumentImageGUID: "page-a"}}}}
 	now := day(11)
-	link := JournalLink{DocNo: "blocked-post", GroupID: "group-a"}
-	approvals := map[JournalLink]JournalApproval{link: {}}
-	lookup := func(context.Context, string) (map[JournalLink]JournalApproval, error) { return approvals, nil }
+	const blockedNumber = "blocked-post"
+	approvals := map[string]JournalApproval{blockedNumber: {}}
+	lookup := func(context.Context, string) (map[string]JournalApproval, error) { return approvals, nil }
 	svc := NewService(nil)
 	svc.now = func() time.Time { return now }
 	svc.LedgerRevision = func(ctx context.Context, shopID string) (string, error) {
@@ -82,7 +82,7 @@ func TestLearningUsesVerifiedJournalVersionsOnly(t *testing.T) {
 	image.CreatedAt = day(7)
 	insert("shop-a", image)
 	unverified := purchase("unverified-post", 5, party, "53000", 100)
-	unverified.DocNo, unverified.DocumentRef = "blocked-post", "group-a"
+	unverified.DocNo = blockedNumber
 	insert("shop-a", unverified)
 	insert("shop-b", purchase("outside", 5, party, "53000", 100))
 
@@ -121,12 +121,12 @@ func TestLearningUsesVerifiedJournalVersionsOnly(t *testing.T) {
 		t.Fatalf("unchanged version rebuilt the entire brain: %d, %+v", loads, got)
 	}
 	approvedAt := day(10)
-	approvals[link] = JournalApproval{JournalID: unverified.GuidFixed, VersionAt: approvedAt}
+	approvals[blockedNumber] = JournalApproval{JournalID: unverified.GuidFixed, VersionAt: approvedAt}
 	now = now.Add(time.Minute)
 	if got := advice(); len(got.Refs) != 1 {
 		t.Fatalf("an older ledger version was learned using a newer approval: %+v", got)
 	}
-	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": unverified.GuidFixed}, bson.M{"$set": bson.M{"updatedat": approvedAt}}); err != nil {
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": unverified.GuidFixed}, bson.M{"$set": bson.M{"updatedat": approvedAt, "documentref": "group-a"}}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Minute)
@@ -134,6 +134,22 @@ func TestLearningUsesVerifiedJournalVersionsOnly(t *testing.T) {
 		return ref.ID == unverified.GuidFixed && ref.VersionAt.Equal(approvedAt)
 	}) {
 		t.Fatalf("the verified ledger version did not become a reference: %+v", got)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": unverified.GuidFixed}, bson.M{"$set": bson.M{"docno": "renumbered", "documentref": ""}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if got := advice(); len(got.Refs) != 2 || !slices.ContainsFunc(got.Refs, func(ref BookingReference) bool {
+		return ref.ID == unverified.GuidFixed && ref.Number == "renumbered" && ref.Source == SourceNoImage
+	}) {
+		t.Fatalf("renumbering or detaching a source did not refresh the reference: %+v", got)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": unverified.GuidFixed}, bson.M{"$set": bson.M{"updatedat": editedAt}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if got := advice(); len(got.Refs) != 1 || got.Refs[0].ID != image.GuidFixed {
+		t.Fatalf("renumbering bypassed the confirmed ledger version: %+v", got)
 	}
 }
 

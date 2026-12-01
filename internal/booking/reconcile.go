@@ -55,29 +55,28 @@ type groupSave struct {
 	Save  SaveAttempt `json:"save"`
 }
 
-func (s *Store) JournalApprovals(ctx context.Context, shopID string) (map[shopbrain.JournalLink]shopbrain.JournalApproval, error) {
+func (s *Store) JournalApprovals(ctx context.Context, shopID string) (map[string]shopbrain.JournalApproval, error) {
 	filter := bson.M{"shopid": shopID, "save_attempts.docno": bson.M{"$exists": true}}
 	cursor, err := s.jobs.Find(ctx, filter, options.Find().SetProjection(bson.M{
-		"_id": 0, "group_id": 1, "save_attempts.docno": 1, "save_attempts.state": 1,
+		"_id": 0, "save_attempts.docno": 1, "save_attempts.state": 1,
 		"save_attempts.journal_id": 1, "save_attempts.journal_version_at": 1,
 	}))
 	if err != nil {
 		return nil, err
 	}
 	defer cursor.Close(ctx)
-	approvals := make(map[shopbrain.JournalLink]shopbrain.JournalApproval)
+	approvals := make(map[string]shopbrain.JournalApproval)
 	for cursor.Next(ctx) {
 		var job Job
 		if err := cursor.Decode(&job); err != nil {
 			return nil, err
 		}
 		for _, attempt := range job.SaveAttempts {
-			key := shopbrain.JournalLink{DocNo: attempt.DocNo, GroupID: job.Source.GroupID}
 			value := shopbrain.JournalApproval{}
 			if attempt.State == SaveConfirmed && attempt.JournalVersionAt != nil {
 				value = shopbrain.JournalApproval{JournalID: attempt.JournalID, VersionAt: *attempt.JournalVersionAt}
 			}
-			approvals[key] = value
+			approvals[attempt.DocNo] = value
 		}
 	}
 	return approvals, cursor.Err()
