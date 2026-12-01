@@ -35,6 +35,13 @@ type GeminiOCR struct {
 	Instrumentation *Instrumentation
 }
 
+const (
+	geminiReadOperation     = "read_document"
+	geminiProposalOperation = "propose_booking"
+)
+
+type geminiUsageObserverKey struct{}
+
 func NewGeminiOCR(ctx context.Context, key, model string) (*GeminiOCR, error) {
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(model) == "" {
 		return nil, &ProcessingError{Code: "gemini_not_configured"}
@@ -51,7 +58,7 @@ func (ocr *GeminiOCR) Close() error {
 }
 
 func (ocr *GeminiOCR) Extract(ctx context.Context, page Media) (ExtractedPage, error) {
-	raw, usage, err := ocr.requestJSON(ctx, "read_document", ocrInstructions, pageSchema(), 4096, genai.Blob{MIMEType: page.Type, Data: page.Data})
+	raw, usage, err := ocr.requestJSON(ctx, geminiReadOperation, ocrInstructions, pageSchema(), 4096, genai.Blob{MIMEType: page.Type, Data: page.Data})
 	if err != nil {
 		return ExtractedPage{}, err
 	}
@@ -89,7 +96,7 @@ func (ocr *GeminiOCR) ProposeBooking(ctx context.Context, bill shopbrain.Booking
 	if err != nil {
 		return nil, &ProcessingError{Code: "proposal_input_invalid"}
 	}
-	raw, _, err := ocr.requestJSON(ctx, "propose_booking", bookingInstructions, bookingProposalSchema(), 2048, genai.Text(payload))
+	raw, _, err := ocr.requestJSON(ctx, geminiProposalOperation, bookingInstructions, bookingProposalSchema(), 2048, genai.Text(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -146,9 +153,15 @@ func (ocr *GeminiOCR) requestJSON(ctx context.Context, operation, instructions s
 		defer span.End()
 	}
 	res, err := model.GenerateContent(ctx, input)
-	if res != nil && res.UsageMetadata != nil {
-		usage := res.UsageMetadata
+	var usage *genai.UsageMetadata
+	if res != nil {
+		usage = res.UsageMetadata
+	}
+	if usage != nil {
 		ocr.Instrumentation.providerUsage(ctx, operation, usage.PromptTokenCount, usage.CandidatesTokenCount, usage.TotalTokenCount)
+	}
+	if observe, ok := ctx.Value(geminiUsageObserverKey{}).(func(string, *genai.UsageMetadata)); ok {
+		observe(operation, usage)
 	}
 	if err != nil {
 		if span != nil {
@@ -171,7 +184,25 @@ func (ocr *GeminiOCR) requestJSON(ctx context.Context, operation, instructions s
 			return "", nil, &ProcessingError{Code: "provider_invalid_output", Retryable: true}
 		}
 	}
-	return output.String(), res.UsageMetadata, nil
+	return output.String(), usage, nil
+}
+
+func (u *HoldoutGeminiUsage) record(operation string, usage *genai.UsageMetadata) {
+	var call HoldoutGeminiOperation
+	call.Calls = 1
+	if usage != nil {
+		call.CallsWithUsage = 1
+		call.InputTokens = int64(usage.PromptTokenCount)
+		call.CachedInputTokens = int64(usage.CachedContentTokenCount)
+		call.OutputTokens = int64(usage.CandidatesTokenCount)
+		call.TotalTokens = int64(usage.TotalTokenCount)
+	}
+	switch operation {
+	case geminiReadOperation:
+		u.OCR.add(call)
+	case geminiProposalOperation:
+		u.Proposal.add(call)
+	}
 }
 
 func pageSchema() *genai.Schema {

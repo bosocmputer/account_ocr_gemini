@@ -88,6 +88,31 @@ func TestHoldoutCountsFailedOCRInLabeledDenominators(t *testing.T) {
 	}
 }
 
+func TestHoldoutCountsVerifiedReadyDraftsOnlyWithCompleteAccountingLabels(t *testing.T) {
+	zero := int64(0)
+	lines := []shopbrain.BookingLine{{Code: "100", Side: "D", AmountSatang: 1000}, {Code: "200", Side: "C", AmountSatang: 1000}}
+	pages := []map[string]Observed{{"document_number": {State: ObservationFound, Text: "INV-1"}}}
+	label := HoldoutLabel{State: DraftReady, Lines: lines, Pages: pages, VAT: &HoldoutTaxLabel{Amount: &zero}, WHT: &HoldoutTaxLabel{Amount: &zero}}
+	noTax := TaxReview{State: TaxNotApplicable, AmountSatang: &zero}
+	draft := HoldoutObservation{ShopID: "shop", PageCount: 1, Pages: pages, State: DraftReady, Lines: lines, VAT: noTax, WHT: noTax}
+	var report HoldoutReport
+	if err := report.Score(draft, label); err != nil {
+		t.Fatal(err)
+	}
+	draft.Pages = []map[string]Observed{{"document_number": {State: ObservationFound, Text: "INV-2"}}}
+	if err := report.Score(draft, label); err != nil {
+		t.Fatal(err)
+	}
+	draft.Pages = pages
+	label.WHT = nil
+	if err := report.Score(draft, label); err != nil {
+		t.Fatal(err)
+	}
+	if report.VerifiedReadyDrafts != 1 || report.Shops["shop"].VerifiedReadyDrafts != 1 {
+		t.Fatalf("missing review labels or mismatched OCR counted as verified: %+v", report)
+	}
+}
+
 func TestHoldoutRunsProductionBookingAgainstFrozenHistory(t *testing.T) {
 	cutoff := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	makeJournal := func(id, expense string, savedAt time.Time) shopbrain.Journal {

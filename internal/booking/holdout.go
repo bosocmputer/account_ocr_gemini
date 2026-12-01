@@ -49,27 +49,68 @@ type HoldoutReviewTimes struct {
 	TotalMilliseconds int64 `json:"total_milliseconds"`
 }
 
+// Calls counts dispatched GenerateContent calls, including responses that omit
+// usage. Token totals describe only the calls with provider-reported metadata.
+type HoldoutGeminiOperation struct {
+	Calls             int   `json:"calls"`
+	CallsWithUsage    int   `json:"calls_with_usage"`
+	InputTokens       int64 `json:"input_tokens"`
+	CachedInputTokens int64 `json:"cached_input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	TotalTokens       int64 `json:"total_tokens"`
+}
+
+func (t *HoldoutGeminiOperation) add(call HoldoutGeminiOperation) {
+	t.Calls += call.Calls
+	t.CallsWithUsage += call.CallsWithUsage
+	t.InputTokens += call.InputTokens
+	t.CachedInputTokens += call.CachedInputTokens
+	t.OutputTokens += call.OutputTokens
+	t.TotalTokens += call.TotalTokens
+}
+
+type HoldoutGeminiUsage struct {
+	OCR      HoldoutGeminiOperation `json:"ocr"`
+	Proposal HoldoutGeminiOperation `json:"proposal"`
+}
+
+func (t *HoldoutGeminiUsage) add(usage *HoldoutGeminiUsage) *HoldoutGeminiUsage {
+	if usage == nil {
+		return t
+	}
+	if t == nil {
+		t = &HoldoutGeminiUsage{}
+	}
+	t.OCR.add(usage.OCR)
+	t.Proposal.add(usage.Proposal)
+	return t
+}
+
 type HoldoutShopReport struct {
-	Cases       int                     `json:"cases"`
-	OCR         map[string]HoldoutScore `json:"ocr_by_field"`
-	Accounts    HoldoutScore            `json:"account_and_side"`
-	LineAmounts HoldoutScore            `json:"line_amounts"`
-	VAT         HoldoutScore            `json:"vat"`
-	WHT         HoldoutScore            `json:"withholding"`
-	Expected    HoldoutScore            `json:"expected_draft_state"`
-	States      map[string]int          `json:"draft_states"`
-	Sources     map[string]int          `json:"advice_sources"`
-	Failures    map[string]int          `json:"failures"`
-	ReviewTimes HoldoutReviewTimes      `json:"review_times"`
+	Cases               int                     `json:"cases"`
+	OCR                 map[string]HoldoutScore `json:"ocr_by_field"`
+	Accounts            HoldoutScore            `json:"account_and_side"`
+	LineAmounts         HoldoutScore            `json:"line_amounts"`
+	VAT                 HoldoutScore            `json:"vat"`
+	WHT                 HoldoutScore            `json:"withholding"`
+	Expected            HoldoutScore            `json:"expected_draft_state"`
+	States              map[string]int          `json:"draft_states"`
+	Sources             map[string]int          `json:"advice_sources"`
+	Failures            map[string]int          `json:"failures"`
+	ReviewTimes         HoldoutReviewTimes      `json:"review_times"`
+	VerifiedReadyDrafts int                     `json:"verified_ready_drafts"`
+	GeminiUsage         *HoldoutGeminiUsage     `json:"gemini_usage,omitempty"`
 }
 
 type HoldoutReport struct {
-	Shops            map[string]*HoldoutShopReport `json:"shops"`
-	OCRRequests      int                           `json:"ocr_requests"`
-	OCRInputTokens   int64                         `json:"ocr_input_tokens"`
-	OCROutputTokens  int64                         `json:"ocr_output_tokens"`
-	OCRTotalTokens   int64                         `json:"ocr_total_tokens"`
-	ProposalRequests int                           `json:"proposal_requests"`
+	Shops               map[string]*HoldoutShopReport `json:"shops"`
+	OCRRequests         int                           `json:"ocr_requests"`
+	OCRInputTokens      int64                         `json:"ocr_input_tokens"`
+	OCROutputTokens     int64                         `json:"ocr_output_tokens"`
+	OCRTotalTokens      int64                         `json:"ocr_total_tokens"`
+	ProposalRequests    int                           `json:"proposal_requests"`
+	VerifiedReadyDrafts int                           `json:"verified_ready_drafts"`
+	GeminiUsage         *HoldoutGeminiUsage           `json:"gemini_usage,omitempty"`
 }
 
 type HoldoutLimits struct {
@@ -105,16 +146,17 @@ type HoldoutEvaluator struct {
 // HoldoutObservation contains the generated facts needed to score a single
 // case later. It omits original files, storage links and draft references.
 type HoldoutObservation struct {
-	ShopID    string                  `json:"shop_id"`
-	GroupID   string                  `json:"group_id"`
-	PageCount int                     `json:"page_count"`
-	Pages     []map[string]Observed   `json:"pages,omitempty"`
-	State     string                  `json:"state,omitempty"`
-	Source    string                  `json:"advice_source,omitempty"`
-	Lines     []shopbrain.BookingLine `json:"lines,omitempty"`
-	VAT       TaxReview               `json:"vat"`
-	WHT       TaxReview               `json:"withholding"`
-	Failure   string                  `json:"failure,omitempty"`
+	ShopID      string                  `json:"shop_id"`
+	GroupID     string                  `json:"group_id"`
+	PageCount   int                     `json:"page_count"`
+	Pages       []map[string]Observed   `json:"pages,omitempty"`
+	State       string                  `json:"state,omitempty"`
+	Source      string                  `json:"advice_source,omitempty"`
+	Lines       []shopbrain.BookingLine `json:"lines,omitempty"`
+	VAT         TaxReview               `json:"vat"`
+	WHT         TaxReview               `json:"withholding"`
+	Failure     string                  `json:"failure,omitempty"`
+	GeminiUsage *HoldoutGeminiUsage     `json:"gemini_usage,omitempty"`
 }
 
 var errHoldoutProposalLimit = errors.New("holdout proposal budget exhausted")
@@ -213,12 +255,17 @@ func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report
 	}
 	outcome.PageCount = count
 	maps.Copy(usedFiles, digests)
+	usage := &HoldoutGeminiUsage{}
+	ctx = context.WithValue(ctx, geminiUsageObserverKey{}, usage.record)
 	pages := make([]ExtractedPage, 0, count)
 	draft := Draft{Source: Source{ShopID: item.ShopID, GroupID: item.GroupID}}
 	defer func() {
 		outcome.State, outcome.Source = draft.State, draft.Advice.Source
 		outcome.Lines = draft.Advice.Lines
 		outcome.VAT, outcome.WHT = draft.VAT, draft.WHT
+		if usage.OCR.Calls > 0 || usage.Proposal.Calls > 0 {
+			outcome.GeminiUsage = usage
+		}
 	}()
 	for _, file := range files {
 		for n := 1; n <= file.count; n++ {
@@ -269,12 +316,18 @@ func (r *HoldoutReport) Score(outcome HoldoutObservation, label HoldoutLabel) er
 		r.Shops[outcome.ShopID] = shop
 	}
 	shop.Cases++
+	shop.GeminiUsage = shop.GeminiUsage.add(outcome.GeminiUsage)
+	r.GeminiUsage = r.GeminiUsage.add(outcome.GeminiUsage)
 	if outcome.Failure != "" {
 		shop.Failures[outcome.Failure]++
 	}
 	if outcome.PageCount > 0 {
-		shop.scoreOCR(label.Pages, outcome.Pages)
-		shop.scoreDraft(label, outcome)
+		matchedOCR := shop.scoreOCR(label.Pages, outcome.Pages)
+		matchedBooking := shop.scoreDraft(label, outcome)
+		if matchedOCR && matchedBooking {
+			shop.VerifiedReadyDrafts++
+			r.VerifiedReadyDrafts++
+		}
 	}
 	return nil
 }
@@ -302,7 +355,8 @@ func validHoldoutLabel(label HoldoutLabel, pageCount int) bool {
 	return linesOK && (label.ReviewMilliseconds == nil || *label.ReviewMilliseconds >= 0)
 }
 
-func (s *HoldoutShopReport) scoreOCR(labels, pages []map[string]Observed) {
+func (s *HoldoutShopReport) scoreOCR(labels, pages []map[string]Observed) bool {
+	var checked HoldoutScore
 	for n, fields := range labels {
 		for name, want := range fields {
 			var got Observed
@@ -310,10 +364,13 @@ func (s *HoldoutShopReport) scoreOCR(labels, pages []map[string]Observed) {
 				got = pages[n][name]
 			}
 			score := s.OCR[name]
-			score.add(holdoutOCRMatch(name, want, got))
+			matched := holdoutOCRMatch(name, want, got)
+			checked.add(matched)
+			score.add(matched)
 			s.OCR[name] = score
 		}
 	}
+	return checked.Labels > 0 && checked.Matches == checked.Labels
 }
 
 func holdoutOCRMatch(name string, want, got Observed) bool {
@@ -340,13 +397,14 @@ func holdoutOCRMatch(name string, want, got Observed) bool {
 	}
 }
 
-func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservation) {
+func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservation) bool {
 	if draft.State != "" {
 		s.States[draft.State]++
 	}
 	if draft.Source != "" {
 		s.Sources[draft.Source]++
 	}
+	var matchedLines, matchedVAT, matchedWHT bool
 	if len(label.Lines) > 0 {
 		want, _ := holdoutLineTotals(label.Lines)
 		got, valid := holdoutLineTotals(draft.Lines)
@@ -357,13 +415,16 @@ func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservat
 			}
 		}
 		s.Accounts.add(accounts)
-		s.LineAmounts.add(valid && maps.Equal(want, got))
+		matchedLines = valid && maps.Equal(want, got)
+		s.LineAmounts.add(matchedLines)
 	}
 	if label.VAT != nil {
-		s.VAT.add(holdoutTaxMatch(*label.VAT, draft.VAT))
+		matchedVAT = holdoutTaxMatch(*label.VAT, draft.VAT)
+		s.VAT.add(matchedVAT)
 	}
 	if label.WHT != nil {
-		s.WHT.add(holdoutTaxMatch(*label.WHT, draft.WHT))
+		matchedWHT = holdoutTaxMatch(*label.WHT, draft.WHT)
+		s.WHT.add(matchedWHT)
 	}
 	if label.State != "" {
 		s.Expected.add(label.State == draft.State)
@@ -372,6 +433,7 @@ func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservat
 		s.ReviewTimes.Count++
 		s.ReviewTimes.TotalMilliseconds += *label.ReviewMilliseconds
 	}
+	return draft.Failure == "" && draft.State == DraftReady && label.State == DraftReady && matchedLines && matchedVAT && matchedWHT
 }
 
 func holdoutLineTotals(lines []shopbrain.BookingLine) (map[[2]string]int64, bool) {

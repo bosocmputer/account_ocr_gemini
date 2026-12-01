@@ -139,3 +139,57 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 		t.Fatalf("unexpected token counters: %v", tokens)
 	}
 }
+
+func TestHoldoutMeasuresGeminiUsageWhenGeneratedOutputFails(t *testing.T) {
+	readJSON, err := json.Marshal(struct {
+		Fields map[string]Observed `json:"fields"`
+	}{fixtureExtractedPage().Fields})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(body), "/9j/AQ==") {
+			http.Error(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, http.StatusTooManyRequests)
+			return
+		}
+		usage := map[string]int{"promptTokenCount": 150, "cachedContentTokenCount": 30, "candidatesTokenCount": 70, "totalTokenCount": 230}
+		answer := string(readJSON)
+		if strings.Contains(string(body), "Propose journal lines") {
+			answer = `{"lines":"invalid"}`
+			usage = map[string]int{"promptTokenCount": 80, "candidatesTokenCount": 20, "totalTokenCount": 125}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": answer}}}, "finishReason": "STOP"}},
+			"usageMetadata": usage,
+		})
+	}))
+	defer server.Close()
+	ctx := t.Context()
+	client, err := genai.NewClient(ctx, option.WithEndpoint(server.URL), option.WithAPIKey("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	gemini := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil }}
+	var outcomes []HoldoutObservation
+	evaluator := HoldoutEvaluator{Extract: gemini.Extract, Observe: func(outcome HoldoutObservation) { outcomes = append(outcomes, outcome) },
+		Drafts: DraftService{Fallback: gemini.ProposeBooking, Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+			return shopbrain.BookingAdvice{Source: shopbrain.BookingNoHistory, Candidates: []shopbrain.CodeName{{Code: "100"}, {Code: "200"}}}, nil
+		}},
+	}
+	report, err := evaluator.Run(ctx, []HoldoutCase{
+		{ShopID: "shop", GroupID: "draft-failed", Files: [][]byte{{0xff, 0xd8, 0xff, 0xe0}}},
+		{ShopID: "shop", GroupID: "rate-limited", Files: [][]byte{{0xff, 0xd8, 0xff, 1}}},
+	}, HoldoutLimits{Pages: 2, Proposals: 1})
+	if err != nil || len(outcomes) != 2 || outcomes[0].Failure != "draft_failed" || outcomes[1].Failure != "ocr_failed" {
+		t.Fatalf("fixture failure modes were not exercised: %+v, %v", report, err)
+	}
+	read := HoldoutGeminiOperation{Calls: 2, CallsWithUsage: 1, InputTokens: 150, CachedInputTokens: 30, OutputTokens: 70, TotalTokens: 230}
+	proposal := HoldoutGeminiOperation{Calls: 1, CallsWithUsage: 1, InputTokens: 80, OutputTokens: 20, TotalTokens: 125}
+	if report.GeminiUsage == nil || report.GeminiUsage.OCR != read || report.GeminiUsage.Proposal != proposal ||
+		outcomes[0].GeminiUsage == nil || outcomes[0].GeminiUsage.Proposal != proposal || outcomes[1].GeminiUsage == nil || outcomes[1].GeminiUsage.OCR.CallsWithUsage != 0 {
+		t.Fatalf("wrong Gemini call or token counts: %+v", report.GeminiUsage)
+	}
+}

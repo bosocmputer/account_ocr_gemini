@@ -81,3 +81,38 @@ func TestHoldoutReplayMatchesLiveScoringIncludingFailedOCR(t *testing.T) {
 		t.Fatal("scored a capture missing a document outcome")
 	}
 }
+
+func TestHoldoutReplayRecomputesReviewedCountsAndUsageFromCapturedCases(t *testing.T) {
+	approved, err := readEvaluationManifest(strings.NewReader(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := readEvaluationScope(strings.NewReader(sample), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shop := &approved.Shops[0]
+	doc := &shop.Documents[0]
+	doc.Label.Lines = []shopbrain.BookingLine{{Code: "100", Side: "D", AmountSatang: 1000}, {Code: "200", Side: "C", AmountSatang: 1000}}
+	zero := int64(0)
+	doc.Label.VAT = &booking.HoldoutTaxLabel{Amount: &zero}
+	doc.Label.WHT = &booking.HoldoutTaxLabel{Amount: &zero}
+	noTax := booking.TaxReview{State: booking.TaxNotApplicable, AmountSatang: &zero}
+	usage := &booking.HoldoutGeminiUsage{OCR: booking.HoldoutGeminiOperation{Calls: 1, CallsWithUsage: 1, TotalTokens: 120}}
+	capture := holdoutCapture{Version: holdoutCaptureVersion, Scope: scope,
+		Result: holdoutResult{Model: "fixture", Basis: holdoutBasis, PageCap: 1, Metrics: booking.HoldoutReport{
+			VerifiedReadyDrafts: 3, GeminiUsage: usage,
+		}},
+		Outcomes: []booking.HoldoutObservation{{ShopID: shop.ID, GroupID: doc.GroupID, PageCount: 1, Pages: doc.Label.Pages,
+			State: doc.Label.State, Lines: doc.Label.Lines, VAT: noTax, WHT: noTax, GeminiUsage: usage}},
+	}
+	result, err := capture.score(approved)
+	if err != nil || result.Metrics.VerifiedReadyDrafts != 1 || result.Metrics.GeminiUsage == nil || result.Metrics.GeminiUsage.OCR != usage.OCR {
+		t.Fatalf("replay duplicated token totals or kept stale review counts: %+v, %v", result.Metrics, err)
+	}
+	capture.Outcomes[0].GeminiUsage = nil
+	result, err = capture.score(approved)
+	if err != nil || result.Metrics.VerifiedReadyDrafts != 1 || result.Metrics.GeminiUsage != nil {
+		t.Fatalf("legacy capture should keep usage unknown: %+v, %v", result.Metrics, err)
+	}
+}

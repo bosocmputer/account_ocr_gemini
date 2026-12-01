@@ -36,6 +36,8 @@ func openNewHoldoutCapture(path string) (*os.File, error) {
 func (capture holdoutCapture) score(reviewed evaluationManifest) (holdoutResult, error) {
 	result := capture.Result
 	result.Metrics.Shops = nil
+	result.Metrics.GeminiUsage = nil
+	result.Metrics.VerifiedReadyDrafts = 0
 	if capture.Version != holdoutCaptureVersion || result.Basis != holdoutBasis || result.Model == "" ||
 		len(reviewed.Shops) == 0 || len(capture.Scope.Shops) != len(reviewed.Shops) {
 		return holdoutResult{}, fmt.Errorf("capture and reviewed manifest use different scopes or formats")
