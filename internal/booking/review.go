@@ -70,22 +70,38 @@ func (s *Store) reviewCollection() *mongo.Collection {
 	return s.jobs.Database().Collection("booking_draft_reviews")
 }
 
-func (s *Store) documentDraft(ctx context.Context, job Job, documentID string) (Draft, error) {
-	draftID := job.DraftID
-	grouped := job.Grouping != nil && documentID != ""
-	if grouped {
-		draftID = ""
+func (s *Store) draftReview(ctx context.Context, draft Draft, id string) (DraftReview, error) {
+	var review DraftReview
+	err := s.reviewCollection().FindOne(ctx, bson.M{"_id": id, "shopid": draft.Source.ShopID, "draft_id": draft.ID}).Decode(&review)
+	return review, err
+}
+
+func (job Job) rootDraftID(documentID string) string {
+	if job.Grouping != nil && documentID != "" {
 		for _, document := range job.Grouping.Documents {
 			if document.ID == documentID {
-				draftID = document.DraftID
-				break
+				return document.DraftID
 			}
 		}
-		if draftID == "" {
+		return ""
+	}
+	return job.DraftID
+}
+
+func (job Job) activeDraftID(rootID string) string {
+	if head := job.DraftHeads[rootID]; head != "" {
+		return head
+	}
+	return rootID
+}
+
+func (s *Store) documentDraft(ctx context.Context, job Job, documentID string) (Draft, error) {
+	grouped := job.Grouping != nil && documentID != ""
+	draftID := job.activeDraftID(job.rootDraftID(documentID))
+	if draftID == "" {
+		if grouped {
 			return Draft{}, ErrNotFound
 		}
-	}
-	if draftID == "" {
 		return Draft{}, ErrDraftPending
 	}
 	draft, err := s.GetDraft(ctx, job.Source.ShopID, draftID)
@@ -99,8 +115,7 @@ func (s *Store) documentDraft(ctx context.Context, job Job, documentID string) (
 		return Draft{}, ErrNotFound
 	}
 	if head := job.ReviewHeads[draft.ID]; head != "" {
-		var review DraftReview
-		err = s.reviewCollection().FindOne(ctx, bson.M{"_id": head, "shopid": job.Source.ShopID, "draft_id": draft.ID}).Decode(&review)
+		review, err := s.draftReview(ctx, draft, head)
 		if err != nil {
 			return Draft{}, err
 		}
@@ -114,6 +129,7 @@ func (s *Store) documentDraft(ctx context.Context, job Job, documentID string) (
 // the job. A regrouping must win or lose the same revision check.
 func (s *Store) publishReview(ctx context.Context, job Job, draft Draft, lines []shopbrain.BookingLine, actor string, now time.Time) (Draft, error) {
 	initial := job
+	selected := initial.activeDraftID(initial.rootDraftID(draft.DocumentID))
 	currentHead := job.ReviewHeads[draft.ID]
 	review := DraftReview{
 		ID: uuid.NewString(), ShopID: job.Source.ShopID, DraftID: draft.ID,
@@ -152,7 +168,7 @@ func (s *Store) publishReview(ctx context.Context, job Job, draft Draft, lines [
 			_, _ = s.reviewCollection().DeleteOne(ctx, bson.M{"_id": review.ID, "shopid": review.ShopID})
 			return Draft{}, ErrSaveLocked
 		}
-		if job.DraftID != initial.DraftID || groupingVersion(job) != groupingVersion(initial) ||
+		if job.activeDraftID(job.rootDraftID(draft.DocumentID)) != selected || groupingVersion(job) != groupingVersion(initial) ||
 			job.Status != initial.Status || job.ReviewHeads[draft.ID] != currentHead {
 			_, _ = s.reviewCollection().DeleteOne(ctx, bson.M{"_id": review.ID, "shopid": review.ShopID})
 			return Draft{}, ErrVersionConflict
@@ -227,5 +243,6 @@ func (h Handlers) review(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	draft.CanRecalculate = canRecalculate(job, draft)
 	c.JSON(http.StatusOK, draft)
 }

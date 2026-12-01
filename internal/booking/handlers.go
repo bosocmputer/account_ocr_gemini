@@ -47,15 +47,16 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.GET("/jobs/:id/evidence", h.evidence)
 	routes.GET("/jobs/:id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
+	routes.GET("/jobs/:id/documents/:document_id/draft/versions", h.draftHistory)
 	if h.ReviewActor != nil {
 		routes.POST("/jobs/:id/actions", h.readAction)
+		routes.POST("/jobs/:id/documents/:document_id/actions", h.documentAction)
 	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {
 		routes.PATCH("/jobs/:id/documents/:document_id/draft", h.review)
 	}
 	if h.ReviewActor != nil && h.Ledger != nil {
 		routes.GET("/saves", h.groupSaves)
-		routes.POST("/jobs/:id/documents/:document_id/actions", h.documentAction)
 		routes.POST("/jobs/:id/documents/:document_id/confirmations", h.confirmation)
 	}
 	routes.GET("/batches/:id", h.batch)
@@ -239,6 +240,21 @@ func (h Handlers) draft(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	if requested := c.Query("version"); requested != "" {
+		version, err := strconv.ParseInt(requested, 10, 64)
+		if err != nil || version < 1 {
+			writeError(c, ErrInput)
+			return
+		}
+		archived, err := h.Store.historicDraft(ctx, job, draft, version)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, archived)
+		return
+	}
+	draft.CanRecalculate = h.ReviewActor != nil && canRecalculate(job, draft)
 	c.JSON(http.StatusOK, draft)
 }
 

@@ -117,6 +117,7 @@ func (h Handlers) groupSaves(c *gin.Context) {
 
 func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt SaveAttempt) (SaveAttempt, bool, error) {
 	initial := job
+	selected := initial.activeDraftID(initial.rootDraftID(draft.DocumentID))
 	for range 8 {
 		if previous := job.saveFor(attempt.DocumentID); previous != nil {
 			if previous.Proof == attempt.Proof && previous.DraftVersion == attempt.DraftVersion && previous.DraftID == attempt.DraftID {
@@ -129,7 +130,7 @@ func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt S
 				return SaveAttempt{}, false, ErrLedgerExists
 			}
 		}
-		if job.Status != StatusCompleted || job.DraftID != initial.DraftID || groupingVersion(job) != groupingVersion(initial) ||
+		if job.Status != StatusCompleted || job.activeDraftID(job.rootDraftID(draft.DocumentID)) != selected || groupingVersion(job) != groupingVersion(initial) ||
 			job.ReviewHeads[draft.ID] != initial.ReviewHeads[draft.ID] {
 			return SaveAttempt{}, false, ErrVersionConflict
 		}
@@ -247,10 +248,12 @@ func (h Handlers) documentAction(c *gin.Context) {
 		return
 	}
 	switch {
-	case req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
+	case h.Ledger != nil && req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
 		h.beginSave(c, req)
-	case req.Action == "request_reconciliation" && req.Journal == nil && identifier.MatchString(req.SaveAttemptID):
+	case h.Ledger != nil && req.Action == "request_reconciliation" && req.Journal == nil && identifier.MatchString(req.SaveAttemptID):
 		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "")
+	case req.Action == "recalculate_draft" && req.Journal == nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
+		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion)
 	default:
 		writeError(c, ErrInput)
 	}

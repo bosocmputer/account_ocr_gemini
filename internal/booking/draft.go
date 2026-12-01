@@ -31,22 +31,24 @@ type TaxReview struct {
 }
 
 type Draft struct {
-	ID           string                  `bson:"_id" json:"draft_id"`
-	Source       Source                  `bson:",inline" json:"source"`
-	EvidenceID   string                  `bson:"evidence_id" json:"evidence_id"`
-	DocumentID   string                  `bson:"document_id,omitempty" json:"document_id,omitempty"`
-	Version      int64                   `bson:"version" json:"version"`
-	State        string                  `bson:"state" json:"state"`
-	Reason       string                  `bson:"reason,omitempty" json:"reason,omitempty"`
-	Number       string                  `bson:"document_number,omitempty" json:"document_number,omitempty"`
-	DocumentType string                  `bson:"document_type,omitempty" json:"document_type,omitempty"`
-	Currency     string                  `bson:"currency,omitempty" json:"currency,omitempty"`
-	TotalSatang  int64                   `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
-	Advice       shopbrain.BookingAdvice `bson:"advice" json:"advice"`
-	VAT          TaxReview               `bson:"vat_review" json:"vat_review"`
-	WHT          TaxReview               `bson:"withholding_review" json:"withholding_review"`
-	Review       *DraftReview            `bson:"-" json:"review,omitempty"`
-	Save         *SaveAttempt            `bson:"-" json:"save,omitempty"`
+	ID             string                  `bson:"_id" json:"draft_id"`
+	Source         Source                  `bson:",inline" json:"source"`
+	EvidenceID     string                  `bson:"evidence_id" json:"evidence_id"`
+	DocumentID     string                  `bson:"document_id,omitempty" json:"document_id,omitempty"`
+	Version        int64                   `bson:"version" json:"version"`
+	PreviousID     string                  `bson:"previous_draft_id,omitempty" json:"-"`
+	State          string                  `bson:"state" json:"state"`
+	Reason         string                  `bson:"reason,omitempty" json:"reason,omitempty"`
+	Number         string                  `bson:"document_number,omitempty" json:"document_number,omitempty"`
+	DocumentType   string                  `bson:"document_type,omitempty" json:"document_type,omitempty"`
+	Currency       string                  `bson:"currency,omitempty" json:"currency,omitempty"`
+	TotalSatang    int64                   `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
+	Advice         shopbrain.BookingAdvice `bson:"advice" json:"advice"`
+	VAT            TaxReview               `bson:"vat_review" json:"vat_review"`
+	WHT            TaxReview               `bson:"withholding_review" json:"withholding_review"`
+	Review         *DraftReview            `bson:"-" json:"review,omitempty"`
+	Save           *SaveAttempt            `bson:"-" json:"save,omitempty"`
+	CanRecalculate bool                    `bson:"-" json:"can_recalculate"`
 }
 
 type DraftService struct {
@@ -95,6 +97,9 @@ func (s DraftService) Draft(ctx context.Context, job Job) (string, error) {
 	if err != nil {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
+	if job.Recalculation != nil {
+		return s.recalculate(ctx, job, evidence)
+	}
 	if job.Grouping != nil {
 		return s.draftGrouped(ctx, evidence, job.Grouping.Documents)
 	}
@@ -125,13 +130,9 @@ func (s DraftService) draftGrouped(ctx context.Context, evidence Evidence, docum
 		if written {
 			return "", ErrMoreDrafts
 		}
-		subset := evidence
-		subset.Pages = make([]PageRef, 0, len(document.Pages))
-		for _, ordinal := range document.Pages {
-			if ordinal < 1 || ordinal > len(evidence.Pages) {
-				return "", &ProcessingError{Code: "grouping_invalid"}
-			}
-			subset.Pages = append(subset.Pages, evidence.Pages[ordinal-1])
+		subset, err := documentEvidence(evidence, document.Pages)
+		if err != nil {
+			return "", err
 		}
 		if err := s.persistDraft(ctx, subset, document.DraftID, document.ID, true); err != nil {
 			return "", err
@@ -143,6 +144,22 @@ func (s DraftService) draftGrouped(ctx context.Context, evidence Evidence, docum
 
 func (s DraftService) persistDraft(ctx context.Context, evidence Evidence, id, documentID string, grouped bool) error {
 	draft := Draft{ID: id, Source: evidence.Source, EvidenceID: evidence.ID, Version: 1}
+	return s.computeDraft(ctx, evidence, draft, documentID, grouped)
+}
+
+func documentEvidence(evidence Evidence, ordinals []int) (Evidence, error) {
+	subset := evidence
+	subset.Pages = make([]PageRef, 0, len(ordinals))
+	for _, ordinal := range ordinals {
+		if ordinal < 1 || ordinal > len(evidence.Pages) {
+			return Evidence{}, &ProcessingError{Code: "grouping_invalid"}
+		}
+		subset.Pages = append(subset.Pages, evidence.Pages[ordinal-1])
+	}
+	return subset, nil
+}
+
+func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft Draft, documentID string, grouped bool) error {
 	bill, facts, err := s.Store.readBill(ctx, evidence)
 	if err != nil {
 		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
@@ -156,7 +173,7 @@ func (s DraftService) persistDraft(ctx context.Context, evidence Evidence, id, d
 	if err := s.decide(ctx, &draft, bill, facts); err != nil {
 		return err
 	}
-	if err := insertMissing(ctx, s.Store.draftsCollection(), id, draft); err != nil {
+	if err := insertMissing(ctx, s.Store.draftsCollection(), draft.ID, draft); err != nil {
 		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
 	return nil

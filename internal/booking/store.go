@@ -188,6 +188,14 @@ func (s *Store) Advance(ctx context.Context, lease Lease, resultID string, now t
 			"stage_attempt": 0, "next_attempt_at": now.UTC(),
 		}, bson.M{"lease_until": ""})
 	case StageDraft:
+		if recalc := lease.Job.Recalculation; recalc != nil {
+			if resultID != recalc.DraftID {
+				return ErrInput
+			}
+			return s.transition(ctx, lease, now, StatusCompleted, "draft_recalculated", resultID, bson.M{
+				"draft_heads." + recalc.RootID: resultID, "status": StatusCompleted,
+			}, bson.M{"lease_until": "", "recalculation": ""})
+		}
 		return s.transition(ctx, lease, now, StatusCompleted, "", resultID, bson.M{
 			"draft_id": resultID, "status": StatusCompleted,
 		}, bson.M{"lease_until": ""})
@@ -197,6 +205,11 @@ func (s *Store) Advance(ctx context.Context, lease Lease, resultID string, now t
 }
 
 func (s *Store) park(ctx context.Context, lease Lease, reason string, now time.Time) error {
+	if lease.Job.Recalculation != nil {
+		return s.transition(ctx, lease, now, StatusNeedsAction, reason, "", bson.M{
+			"status": StatusCompleted,
+		}, bson.M{"lease_until": "", "recalculation": ""})
+	}
 	return s.transition(ctx, lease, now, StatusNeedsAction, reason, "", bson.M{
 		"status": StatusNeedsAction,
 	}, bson.M{"lease_until": ""})
@@ -227,6 +240,9 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 		Sequence: job.Revision + 1, Stage: job.Stage, Status: status,
 		Attempt: job.Attempt, At: now, Reason: reason, ResultID: resultID,
 	}
+	if recalc := job.Recalculation; recalc != nil {
+		event.Actor, event.DocumentID, event.DraftVersion = recalc.Actor, recalc.DocumentID, recalc.ExpectedVersion+1
+	}
 	update := bson.M{
 		"$set":  set,
 		"$inc":  bson.M{"revision": 1},
@@ -241,7 +257,7 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 	}
 	if err == nil {
 		extra := []slog.Attr{slog.Int64("stage_ms", max(0, now.Sub(job.UpdatedAt).Milliseconds()))}
-		if job.Stage == StageDraft && status == StatusCompleted {
+		if job.Stage == StageDraft && status == StatusCompleted && job.Recalculation == nil {
 			extra = append(extra, slog.Int64("time_to_draft_ms", max(0, now.Sub(job.CreatedAt).Milliseconds())))
 		}
 		s.logJobEvent(ctx, job, event, extra...)

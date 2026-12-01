@@ -76,14 +76,16 @@ type Job struct {
 	CreatedAt    time.Time `bson:"created_at" json:"created_at"`
 	UpdatedAt    time.Time `bson:"updated_at" json:"updated_at"`
 
-	NextAttemptAt *time.Time        `bson:"next_attempt_at,omitempty" json:"next_attempt_at,omitempty"`
-	LeaseUntil    *time.Time        `bson:"lease_until,omitempty" json:"-"`
-	EvidenceID    string            `bson:"evidence_id,omitempty" json:"evidence_id,omitempty"`
-	DraftID       string            `bson:"draft_id,omitempty" json:"draft_id,omitempty"`
-	Grouping      *Grouping         `bson:"grouping,omitempty" json:"grouping,omitempty"`
-	ReviewHeads   map[string]string `bson:"review_heads,omitempty" json:"-"`
-	SaveAttempts  []SaveAttempt     `bson:"save_attempts,omitempty" json:"save_attempts,omitempty"`
-	Events        []Event           `bson:"events" json:"events"`
+	NextAttemptAt *time.Time          `bson:"next_attempt_at,omitempty" json:"next_attempt_at,omitempty"`
+	LeaseUntil    *time.Time          `bson:"lease_until,omitempty" json:"-"`
+	EvidenceID    string              `bson:"evidence_id,omitempty" json:"evidence_id,omitempty"`
+	DraftID       string              `bson:"draft_id,omitempty" json:"draft_id,omitempty"`
+	Grouping      *Grouping           `bson:"grouping,omitempty" json:"grouping,omitempty"`
+	DraftHeads    map[string]string   `bson:"draft_heads,omitempty" json:"-"`
+	ReviewHeads   map[string]string   `bson:"review_heads,omitempty" json:"-"`
+	Recalculation *DraftRecalculation `bson:"recalculation,omitempty" json:"recalculation,omitempty"`
+	SaveAttempts  []SaveAttempt       `bson:"save_attempts,omitempty" json:"save_attempts,omitempty"`
+	Events        []Event             `bson:"events" json:"events"`
 }
 
 type JobOrigin struct {

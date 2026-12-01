@@ -81,7 +81,7 @@ func (s *Store) sourceStatuses(ctx context.Context, shopID string, groups []stri
 	rows, err := s.jobs.Find(ctx, bson.M{"shopid": shopID, "$or": queries}, options.Find().SetProjection(bson.M{
 		"job_id": 1, "group_id": 1, "status": 1, "stage": 1, "draft_id": 1, "grouping": 1,
 		"attempt": 1, "revision": 1,
-		"save_attempts": 1, "events": bson.M{"$slice": -1},
+		"draft_heads": 1, "save_attempts": 1, "events": bson.M{"$slice": -1},
 	}))
 	if err != nil {
 		return nil, err
@@ -96,10 +96,10 @@ func (s *Store) sourceStatuses(ctx context.Context, shopID string, groups []stri
 		byGroup[job.Source.GroupID] = job
 		if job.Grouping != nil {
 			for _, document := range job.Grouping.Documents {
-				draftIDs = append(draftIDs, document.DraftID)
+				draftIDs = append(draftIDs, job.activeDraftID(document.DraftID))
 			}
 		} else if job.DraftID != "" {
-			draftIDs = append(draftIDs, job.DraftID)
+			draftIDs = append(draftIDs, job.activeDraftID(job.DraftID))
 		}
 	}
 	drafts, err := s.statusDrafts(ctx, shopID, draftIDs)
@@ -121,9 +121,9 @@ func (s *Store) sourceStatuses(ctx context.Context, shopID string, groups []stri
 		}
 		if job.Grouping != nil {
 			for _, document := range job.Grouping.Documents {
-				row.Documents = append(row.Documents, documentProgress(job, document.ID, drafts[document.DraftID]))
+				row.Documents = append(row.Documents, documentProgress(job, document.ID, drafts[job.activeDraftID(document.DraftID)]))
 			}
-		} else if draft, found := drafts[job.DraftID]; found {
+		} else if draft, found := drafts[job.activeDraftID(job.DraftID)]; found {
 			row.Documents = []DocumentStatus{documentProgress(job, draft.DocumentID, draft)}
 		}
 		if job.Status == StatusCompleted && len(row.Documents) != 0 {

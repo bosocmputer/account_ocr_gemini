@@ -121,7 +121,7 @@ func (i *Instrumentation) stageFinished(ctx context.Context, job Job, event Even
 	if event.Status == StatusNeedsAction || event.Status == StatusRetryWait {
 		i.failures.Add(ctx, 1, labels)
 	}
-	if event.Stage == StageDraft && event.Status == StatusCompleted {
+	if event.Stage == StageDraft && event.Status == StatusCompleted && job.Recalculation == nil {
 		i.draftTime.Record(ctx, max(0, event.At.Sub(job.CreatedAt)).Seconds(), metric.WithAttributes(attribute.Bool("booking.interactive", job.Interactive)))
 	}
 }

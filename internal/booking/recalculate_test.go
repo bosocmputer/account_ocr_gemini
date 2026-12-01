@@ -1,0 +1,149 @@
+package booking
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+	"github.com/gin-gonic/gin"
+)
+
+func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing.T) {
+	store, ctx := testStore(t)
+	job, evidenceID := bookingEvidenceFixture(t, store, ctx, "A-01", "B-02")
+	lease, err := store.Claim(ctx, job.Source.ShopID, time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Advance(ctx, lease, evidenceID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var ruleRevision int64 = 1
+	var decisions []string
+	drafter := DraftService{Store: store, Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		decisions = append(decisions, bill.Number)
+		if ruleRevision == 3 {
+			return shopbrain.BookingAdvice{}, fmt.Errorf("knowledge fixture unavailable")
+		}
+		return shopbrain.BookingAdvice{Source: shopbrain.BookingRule,
+			Rules: []shopbrain.BookingRuleRef{{ID: "rule-fixture", Revision: ruleRevision}},
+			Lines: []shopbrain.BookingLine{{Code: "500", Side: "D", AmountSatang: 10700}, {Code: "200", Side: "C", AmountSatang: 10700}},
+		}, nil
+	}}
+	worker := NewWorker(store, testProcessor{draft: drafter.Draft})
+	run := func() {
+		t.Helper()
+		if ran, err := worker.RunOne(ctx, "shop-a"); !ran || err != nil {
+			t.Fatalf("draft worker: %t %v", ran, err)
+		}
+	}
+	run()
+	group, err := store.SetGrouping(ctx, "shop-a", job.ID, 0, [][]int{{1}, {2}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run()
+	run()
+	group, err = store.Get(ctx, "shop-a", group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := group.Grouping.Documents[0], group.Grouping.Documents[1]
+	base, err := store.documentDraft(ctx, group, second.ID)
+	if err != nil || base.Number != "B-02" {
+		t.Fatalf("second document: %+v %v", base, err)
+	}
+	manual := []shopbrain.BookingLine{{Code: "501", Side: "D", AmountSatang: 10700}, {Code: "200", Side: "C", AmountSatang: 10700}}
+	if _, err := store.publishReview(ctx, group, base, manual, "reviewer", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Get(ctx, "shop-a", group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	Handlers{Store: store, Authorize: func(context.Context, string, string) error { return nil },
+		ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil },
+		Resolve: func(context.Context, string, []string) (map[string]Source, error) {
+			return map[string]Source{job.Source.GroupID: job.Source}, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
+	doc := "/jobs/" + job.ID + "/documents/" + second.ID
+	queue := func(version int64, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"shopid":"shop-a","action":"recalculate_draft","expected_version":%d}`, version)
+		rec := requestBooking(router, "POST", doc+"/actions", "accountant", body)
+		if rec.Code != want {
+			t.Fatalf("queue expected %d, got %d: %s", want, rec.Code, rec.Body)
+		}
+	}
+	read := func(query string) Draft {
+		t.Helper()
+		res := requestBooking(router, "GET", doc+"/draft?shopid=shop-a"+query, "accountant", "")
+		var draft Draft
+		if err := json.Unmarshal(res.Body.Bytes(), &draft); res.Code != http.StatusOK || err != nil {
+			t.Fatalf("read draft %q: %d %s %v", query, res.Code, res.Body, err)
+		}
+		return draft
+	}
+
+	ruleRevision = 2
+	queue(1, http.StatusConflict)
+	queue(2, http.StatusAccepted)
+	queue(2, http.StatusAccepted)
+	if got := read(""); got.Version != 2 || len(decisions) != 2 {
+		t.Fatalf("queued recalculation changed a review or reran advice: %+v (%v)", got, decisions)
+	}
+	reopened := NewStore(store.jobs.Database())
+	drafter.Store = reopened
+	worker = NewWorker(reopened, testProcessor{draft: drafter.Draft})
+	run()
+	current := read("")
+	if current.Version != 3 || current.ID == base.ID || current.EvidenceID != evidenceID || current.Review != nil ||
+		current.Advice.Rules[0].Revision != 2 || len(decisions) != 3 || decisions[2] != "B-02" {
+		t.Fatalf("bad new draft or repeated/incorrect input: %+v %v", current, decisions)
+	}
+	if old := read("&version=2"); old.Version != 2 || old.Review == nil || old.Review.Lines[0].Code != "501" || old.Advice.Rules[0].Revision != 1 {
+		t.Fatalf("accountant's reviewed version was lost: %+v", old)
+	}
+	if original := read("&version=1"); original.ID != base.ID || original.Review != nil || original.Advice.Rules[0].Revision != 1 {
+		t.Fatalf("original advice was changed: %+v", original)
+	}
+	history := requestBooking(router, "GET", doc+"/draft/versions?shopid=shop-a", "accountant", "")
+	var versions []struct{ Version int64 }
+	if err := json.Unmarshal(history.Body.Bytes(), &versions); history.Code != http.StatusOK || err != nil || len(versions) != 3 || versions[0].Version != 3 || versions[2].Version != 1 {
+		t.Fatalf("history: %d %s %v", history.Code, history.Body, err)
+	}
+	after, err := store.Get(ctx, "shop-a", job.ID)
+	if err != nil || after.Status != StatusCompleted || before.Grouping.Version != after.Grouping.Version {
+		t.Fatalf("invalid published job: %+v %v", after, err)
+	}
+	other, err := store.documentDraft(ctx, after, first.ID)
+	if err != nil || other.Version != 1 || other.Number != "A-01" {
+		t.Fatalf("sibling draft changed: %+v %v", other, err)
+	}
+	if _, _, err := store.reserveSave(ctx, before, base, SaveAttempt{DocumentID: second.ID}); err != ErrVersionConflict {
+		t.Fatalf("a stale sibling draft could get reserved for save: %v", err)
+	}
+
+	ruleRevision = 3
+	queue(3, http.StatusAccepted)
+	clock := time.Now().Add(time.Second)
+	worker.now = func() time.Time { return clock }
+	for range maxStageAttempts {
+		run()
+		clock = clock.Add(time.Minute)
+	}
+	recovered, err := store.Get(ctx, "shop-a", job.ID)
+	if err != nil || recovered.Status != StatusCompleted || recovered.Recalculation != nil ||
+		recovered.Events[len(recovered.Events)-1].Reason != "shop_knowledge_unavailable" {
+		t.Fatalf("failed recalculation did not release prior draft: %+v %v", recovered, err)
+	}
+	if active := read(""); active.ID != current.ID || active.Version != current.Version {
+		t.Fatalf("failed attempt changed published version: %+v", active)
+	}
+}
