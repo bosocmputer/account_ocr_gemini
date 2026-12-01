@@ -18,6 +18,7 @@ type billRead struct {
 	netPayable, retention             *int64
 	adjustment                        AdjustmentEvidence
 	payment                           PaymentEvidence
+	printedDate                       string
 }
 
 func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
@@ -61,7 +62,7 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 				values[name] = value
 			} else if !strings.EqualFold(old, value) && (name == "document_number" || name == "seller_tax_id" || name == "buyer_tax_id") {
 				facts.mixed = true
-			} else if name == "document_date" && billDate(old) != billDate(value) {
+			} else if name == "document_date" && !samePrintedBillDate(old, value) {
 				facts.mixed = true
 			}
 		}
@@ -101,6 +102,7 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 	facts.vatBase, facts.vatExempt = amounts["vat_taxable_base"], amounts["vat_exempt_base"]
 	facts.netPayable, facts.retention = amounts["net_payable"], amounts["retention"]
 	facts.payment.Date = bill.Date
+	facts.printedDate = values["document_date"]
 	return bill, facts, nil
 }
 
@@ -168,24 +170,47 @@ func parseSatang(value string) (int64, bool) {
 
 var thaiMonthName = []string{"มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"}
 var thaiMonthShort = []string{"มค", "กพ", "มีค", "เมย", "พค", "มิย", "กค", "สค", "กย", "ตค", "พย", "ธค"}
+var printedBuddhistMarker = regexp.MustCompile(`พ\.\s*ศ\.?`)
+var printedGregorianMarker = regexp.MustCompile(`ค\.\s*ศ\.?`)
+var numericBillDate = regexp.MustCompile(`^(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4})$`)
+
+func samePrintedBillDate(left, right string) bool {
+	if date := billDate(left); date != "" {
+		return date == billDate(right)
+	}
+	return strings.Join(strings.Fields(thaiDigits(left)), " ") == strings.Join(strings.Fields(thaiDigits(right)), " ")
+}
 
 func billDate(raw string) string {
 	raw = strings.TrimSpace(thaiDigits(raw))
-	numbers := strings.FieldsFunc(raw, func(c rune) bool { return c == '-' || c == '/' || c == '.' })
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "วันที่"))
+	buddhist, gregorian := printedBuddhistMarker.MatchString(raw), printedGregorianMarker.MatchString(raw)
+	if buddhist && gregorian {
+		return ""
+	}
+	raw = printedBuddhistMarker.ReplaceAllString(raw, " ")
+	raw = printedGregorianMarker.ReplaceAllString(raw, " ")
+	raw = strings.ReplaceAll(raw, " เดือน ", " ")
+	numeric := strings.Join(strings.Fields(raw), "")
 	var dd, mm, yyyy string
-	switch {
-	case len(numbers) == 3 && len(numbers[0]) == 4:
-		yyyy, mm, dd = numbers[0], numbers[1], numbers[2]
-	case len(numbers) == 3 && len(numbers[2]) == 4:
-		dd, mm, yyyy = numbers[0], numbers[1], numbers[2]
-	default:
+	if numericBillDate.MatchString(numeric) {
+		numbers := strings.FieldsFunc(numeric, func(c rune) bool { return c == '-' || c == '/' || c == '.' })
+		if len(numbers[0]) == 4 {
+			yyyy, mm, dd = numbers[0], numbers[1], numbers[2]
+		} else {
+			dd, mm, yyyy = numbers[0], numbers[1], numbers[2]
+		}
+	} else {
 		text := strings.Fields(raw)
 		if len(text) != 3 || len(text[2]) != 4 {
 			return ""
 		}
 		dd, yyyy = text[0], text[2]
+		monthName := strings.ReplaceAll(text[1], ".", "")
 		for i, name := range thaiMonthName {
-			if text[1] == name || strings.ReplaceAll(text[1], ".", "") == thaiMonthShort[i] {
+			english := time.Month(i + 1).String()
+			if text[1] == name || monthName == thaiMonthShort[i] ||
+				strings.EqualFold(monthName, english) || strings.EqualFold(monthName, english[:3]) {
 				mm = strconv.Itoa(i + 1)
 				break
 			}
@@ -197,7 +222,10 @@ func billDate(raw string) string {
 	if yerr != nil || merr != nil || derr != nil {
 		return ""
 	}
-	if year >= 2400 {
+	if gregorian && year >= 2400 {
+		return ""
+	}
+	if buddhist || year >= 2400 {
 		year -= 543
 	}
 	if year < 1900 || year > 2199 {

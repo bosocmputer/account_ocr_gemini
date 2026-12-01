@@ -240,6 +240,7 @@ type documentActionRequest struct {
 	ExpectedVersion int64          `json:"expected_version"`
 	Journal         *LedgerJournal `json:"journal,omitempty"`
 	SaveAttemptID   string         `json:"save_attempt_id,omitempty"`
+	ConfirmedDate   string         `json:"confirmed_document_date,omitempty"`
 }
 
 func (h Handlers) documentAction(c *gin.Context) {
@@ -248,12 +249,12 @@ func (h Handlers) documentAction(c *gin.Context) {
 		return
 	}
 	switch {
-	case h.Ledger != nil && req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
+	case h.Ledger != nil && req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "" && req.ConfirmedDate == "":
 		h.beginSave(c, req)
-	case h.Ledger != nil && req.Action == "request_reconciliation" && req.Journal == nil && identifier.MatchString(req.SaveAttemptID):
+	case h.Ledger != nil && req.Action == "request_reconciliation" && req.Journal == nil && identifier.MatchString(req.SaveAttemptID) && req.ConfirmedDate == "":
 		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "")
 	case req.Action == "recalculate_draft" && req.Journal == nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
-		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion)
+		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion, req.ConfirmedDate)
 	default:
 		writeError(c, ErrInput)
 	}

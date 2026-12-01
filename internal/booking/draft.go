@@ -38,29 +38,37 @@ type SettlementReview struct {
 	GrossCalculated bool   `bson:"gross_calculated,omitempty" json:"gross_calculated,omitempty"`
 }
 
+type DocumentDateConfirmation struct {
+	Date  string `bson:"date" json:"date"`
+	Actor string `bson:"actor" json:"actor"`
+}
+
 type Draft struct {
-	ID              string                  `bson:"_id" json:"draft_id"`
-	Source          Source                  `bson:",inline" json:"source"`
-	EvidenceID      string                  `bson:"evidence_id" json:"evidence_id"`
-	DocumentID      string                  `bson:"document_id,omitempty" json:"document_id,omitempty"`
-	Version         int64                   `bson:"version" json:"version"`
-	PreviousID      string                  `bson:"previous_draft_id,omitempty" json:"-"`
-	State           string                  `bson:"state" json:"state"`
-	Reason          string                  `bson:"reason,omitempty" json:"reason,omitempty"`
-	Number          string                  `bson:"document_number,omitempty" json:"document_number,omitempty"`
-	DocumentType    string                  `bson:"document_type,omitempty" json:"document_type,omitempty"`
-	Currency        string                  `bson:"currency,omitempty" json:"currency,omitempty"`
-	TotalSatang     int64                   `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
-	Settlement      *SettlementReview       `bson:"settlement,omitempty" json:"settlement,omitempty"`
-	Advice          shopbrain.BookingAdvice `bson:"advice" json:"advice"`
-	VAT             TaxReview               `bson:"vat_review" json:"vat_review"`
-	WHT             TaxReview               `bson:"withholding_review" json:"withholding_review"`
-	Adjustment      *AdjustmentEvidence     `bson:"adjustment,omitempty" json:"-"`
-	Payment         *PaymentEvidence        `bson:"payment_evidence,omitempty" json:"-"`
-	Review          *DraftReview            `bson:"-" json:"review,omitempty"`
-	Save            *SaveAttempt            `bson:"-" json:"save,omitempty"`
-	CanRecalculate  bool                    `bson:"-" json:"can_recalculate"`
-	RelatedDocument *RelatedDocument        `bson:"-" json:"related_document,omitempty"`
+	ID               string                    `bson:"_id" json:"draft_id"`
+	Source           Source                    `bson:",inline" json:"source"`
+	EvidenceID       string                    `bson:"evidence_id" json:"evidence_id"`
+	DocumentID       string                    `bson:"document_id,omitempty" json:"document_id,omitempty"`
+	Version          int64                     `bson:"version" json:"version"`
+	PreviousID       string                    `bson:"previous_draft_id,omitempty" json:"-"`
+	State            string                    `bson:"state" json:"state"`
+	Reason           string                    `bson:"reason,omitempty" json:"reason,omitempty"`
+	Number           string                    `bson:"document_number,omitempty" json:"document_number,omitempty"`
+	DocumentDate     string                    `bson:"document_date,omitempty" json:"document_date,omitempty"`
+	PrintedDate      string                    `bson:"printed_date,omitempty" json:"printed_date,omitempty"`
+	DateConfirmation *DocumentDateConfirmation `bson:"date_confirmation,omitempty" json:"date_confirmation,omitempty"`
+	DocumentType     string                    `bson:"document_type,omitempty" json:"document_type,omitempty"`
+	Currency         string                    `bson:"currency,omitempty" json:"currency,omitempty"`
+	TotalSatang      int64                     `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
+	Settlement       *SettlementReview         `bson:"settlement,omitempty" json:"settlement,omitempty"`
+	Advice           shopbrain.BookingAdvice   `bson:"advice" json:"advice"`
+	VAT              TaxReview                 `bson:"vat_review" json:"vat_review"`
+	WHT              TaxReview                 `bson:"withholding_review" json:"withholding_review"`
+	Adjustment       *AdjustmentEvidence       `bson:"adjustment,omitempty" json:"-"`
+	Payment          *PaymentEvidence          `bson:"payment_evidence,omitempty" json:"-"`
+	Review           *DraftReview              `bson:"-" json:"review,omitempty"`
+	Save             *SaveAttempt              `bson:"-" json:"save,omitempty"`
+	CanRecalculate   bool                      `bson:"-" json:"can_recalculate"`
+	RelatedDocument  *RelatedDocument          `bson:"-" json:"related_document,omitempty"`
 }
 
 type DraftService struct {
@@ -190,6 +198,10 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 
 func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
 	related := relatedAction(bill.DocumentType)
+	if draft.DateConfirmation != nil {
+		bill.Date = draft.DateConfirmation.Date
+	}
+	draft.DocumentDate, draft.PrintedDate = bill.Date, facts.printedDate
 	if facts.netPayable != nil || facts.retention != nil {
 		draft.Settlement = &SettlementReview{NetPayable: facts.netPayable, Retention: facts.retention}
 		if related == "" && !facts.mixed && !facts.unreadable && !facts.amountConflict {
@@ -255,6 +267,10 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	case observedSatang(facts.retention) > 0:
 		draft.State, draft.Reason = DraftInformation, "retention_requires_review"
 		draft.Advice.Question = "พบเงินประกันผลงาน กรุณายืนยันบัญชีเงินประกันและยอดสุทธิก่อนลงบัญชี"
+		return nil
+	case facts.printedDate != "" && bill.Date == "":
+		draft.State, draft.Reason = DraftInformation, "document_date_needs_confirmation"
+		draft.Advice.Question = "กรุณายืนยันวันที่บนต้นฉบับก่อนใช้กฎตามวันที่มีผล"
 		return nil
 	}
 	advice, err := s.Advise(ctx, draft.Source.ShopID, bill)

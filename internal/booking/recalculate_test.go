@@ -24,8 +24,10 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 	}
 	var ruleRevision int64 = 1
 	var decisions []string
+	var dates []string
 	drafter := DraftService{Store: store, Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 		decisions = append(decisions, bill.Number)
+		dates = append(dates, bill.Date)
 		if ruleRevision == 3 {
 			return shopbrain.BookingAdvice{}, fmt.Errorf("knowledge fixture unavailable")
 		}
@@ -73,9 +75,9 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 		},
 	}.Register(router.Group("/billscan/api/v1/booking"))
 	doc := "/jobs/" + job.ID + "/documents/" + second.ID
-	queue := func(version int64, want int) {
+	queue := func(version int64, confirmedDate string, want int) {
 		t.Helper()
-		body := fmt.Sprintf(`{"shopid":"shop-a","action":"recalculate_draft","expected_version":%d}`, version)
+		body := fmt.Sprintf(`{"shopid":"shop-a","action":"recalculate_draft","expected_version":%d,"confirmed_document_date":%q}`, version, confirmedDate)
 		rec := requestBooking(router, "POST", doc+"/actions", "accountant", body)
 		if rec.Code != want {
 			t.Fatalf("queue expected %d, got %d: %s", want, rec.Code, rec.Body)
@@ -92,9 +94,11 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 	}
 
 	ruleRevision = 2
-	queue(1, http.StatusConflict)
-	queue(2, http.StatusAccepted)
-	queue(2, http.StatusAccepted)
+	queue(1, "2026-11-24", http.StatusConflict)
+	queue(2, "2026-02-31", http.StatusBadRequest)
+	queue(2, "2026-11-24", http.StatusAccepted)
+	queue(2, "2026-11-24", http.StatusAccepted)
+	queue(2, "2026-11-25", http.StatusConflict)
 	if got := read(""); got.Version != 2 || len(decisions) != 2 {
 		t.Fatalf("queued recalculation changed a review or reran advice: %+v (%v)", got, decisions)
 	}
@@ -104,13 +108,16 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 	run()
 	current := read("")
 	if current.Version != 3 || current.ID == base.ID || current.EvidenceID != evidenceID || current.Review != nil ||
-		current.Advice.Rules[0].Revision != 2 || len(decisions) != 3 || decisions[2] != "B-02" {
+		current.Advice.Rules[0].Revision != 2 || len(decisions) != 3 || decisions[2] != "B-02" || dates[2] != "2026-11-24" ||
+		current.DateConfirmation == nil || current.DateConfirmation.Actor != "accountant" ||
+		current.DocumentDate != "2026-11-24" || current.PrintedDate != "๒๖/๑๑/๒๕๖๙" {
 		t.Fatalf("bad new draft or repeated/incorrect input: %+v %v", current, decisions)
 	}
 	if old := read("&version=2"); old.Version != 2 || old.Review == nil || old.Review.Lines[0].Code != "501" || old.Advice.Rules[0].Revision != 1 {
 		t.Fatalf("accountant's reviewed version was lost: %+v", old)
 	}
-	if original := read("&version=1"); original.ID != base.ID || original.Review != nil || original.Advice.Rules[0].Revision != 1 {
+	if original := read("&version=1"); original.ID != base.ID || original.Review != nil || original.Advice.Rules[0].Revision != 1 ||
+		original.DateConfirmation != nil || original.DocumentDate != "2026-11-26" {
 		t.Fatalf("original advice was changed: %+v", original)
 	}
 	history := requestBooking(router, "GET", doc+"/draft/versions?shopid=shop-a", "accountant", "")
@@ -131,7 +138,7 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 	}
 
 	ruleRevision = 3
-	queue(3, http.StatusAccepted)
+	queue(3, "", http.StatusAccepted)
 	clock := time.Now().Add(time.Second)
 	worker.now = func() time.Time { return clock }
 	for range maxStageAttempts {
@@ -145,5 +152,12 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 	}
 	if active := read(""); active.ID != current.ID || active.Version != current.Version {
 		t.Fatalf("failed attempt changed published version: %+v", active)
+	}
+	ruleRevision = 4
+	queue(3, "", http.StatusAccepted)
+	run()
+	if next := read(""); next.Version != 4 || next.DocumentDate != "2026-11-24" || next.DateConfirmation == nil ||
+		next.DateConfirmation.Actor != "accountant" || dates[len(dates)-1] != "2026-11-24" {
+		t.Fatalf("recalculation lost a previously confirmed date: %+v (%v)", next, dates)
 	}
 }

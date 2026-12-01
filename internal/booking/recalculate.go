@@ -20,13 +20,21 @@ type DraftRecalculation struct {
 	DraftID         string `bson:"draft_id" json:"-"`
 	ExpectedVersion int64  `bson:"expected_version" json:"-"`
 	Actor           string `bson:"actor" json:"-"`
+	ConfirmedDate   string `bson:"confirmed_date,omitempty" json:"-"`
 }
 
-func (r *DraftRecalculation) matches(documentID string, version int64) bool {
-	return r != nil && r.DocumentID == documentID && r.ExpectedVersion == version
+func (r *DraftRecalculation) matches(documentID string, version int64, confirmedDate string) bool {
+	return r != nil && r.DocumentID == documentID && r.ExpectedVersion == version && r.ConfirmedDate == confirmedDate
 }
 
-func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64) {
+func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64, confirmedDate string) {
+	if confirmedDate != "" {
+		date, err := time.Parse(time.DateOnly, confirmedDate)
+		if err != nil || date.Year() < 1900 || date.Year() > 2199 {
+			writeError(c, ErrInput)
+			return
+		}
+	}
 	documentID := c.Param("document_id")
 	ctx := c.Request.Context()
 	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
@@ -34,7 +42,7 @@ func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64)
 		writeError(c, err)
 		return
 	}
-	if job.Recalculation.matches(documentID, version) {
+	if job.Recalculation.matches(documentID, version, confirmedDate) {
 		h.writeJob(c, http.StatusAccepted, job)
 		return
 	}
@@ -60,7 +68,7 @@ func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64)
 		writeError(c, err)
 		return
 	}
-	queued, err := h.Store.queueRecalculation(ctx, job, draft, actor, time.Now())
+	queued, err := h.Store.queueRecalculation(ctx, job, draft, actor, confirmedDate, time.Now())
 	if err != nil {
 		writeError(c, err)
 		return
@@ -72,15 +80,18 @@ func canRecalculate(job Job, draft Draft) bool {
 	return job.Status == StatusCompleted && draft.DocumentID != "" && draft.State != DraftGrouping && draft.Reason != originalJournalRequired && draft.Save == nil
 }
 
-func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, actor string, now time.Time) (Job, error) {
+func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, actor, confirmedDate string, now time.Time) (Job, error) {
 	now = now.UTC()
 	recalc := DraftRecalculation{
 		DocumentID: draft.DocumentID, RootID: job.rootDraftID(draft.DocumentID), PreviousID: draft.ID,
-		DraftID: uuid.NewString(), ExpectedVersion: draft.Version, Actor: actor,
+		DraftID: uuid.NewString(), ExpectedVersion: draft.Version, Actor: actor, ConfirmedDate: confirmedDate,
 	}
 	event := Event{
 		Sequence: job.Revision + 1, Stage: StageDraft, Status: StatusQueued, Attempt: job.Attempt,
 		At: now, Reason: "draft_recalculation_requested", DocumentID: recalc.DocumentID, DraftVersion: draft.Version, Actor: actor,
+	}
+	if confirmedDate != "" {
+		event.Reason = "document_date_confirmed"
 	}
 	filter := jobScope(job.Source.ShopID, job.ID)
 	filter["revision"] = job.Revision
@@ -93,7 +104,7 @@ func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, ac
 	}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&updated)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		current, err := s.Get(ctx, job.Source.ShopID, job.ID)
-		if err == nil && !current.Recalculation.matches(recalc.DocumentID, recalc.ExpectedVersion) {
+		if err == nil && !current.Recalculation.matches(recalc.DocumentID, recalc.ExpectedVersion, recalc.ConfirmedDate) {
 			err = ErrVersionConflict
 		}
 		return current, err
@@ -131,6 +142,15 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 	draft := Draft{
 		ID: recalc.DraftID, Source: evidence.Source, EvidenceID: evidence.ID,
 		PreviousID: recalc.PreviousID, Version: recalc.ExpectedVersion + 1,
+	}
+	if recalc.ConfirmedDate != "" {
+		draft.DateConfirmation = &DocumentDateConfirmation{Date: recalc.ConfirmedDate, Actor: recalc.Actor}
+	} else {
+		previous, err := s.Store.GetDraft(ctx, job.Source.ShopID, recalc.PreviousID)
+		if err != nil {
+			return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+		}
+		draft.DateConfirmation = previous.DateConfirmation
 	}
 	return draft.ID, s.computeDraft(ctx, evidence, draft, recalc.DocumentID, job.Grouping != nil)
 }
