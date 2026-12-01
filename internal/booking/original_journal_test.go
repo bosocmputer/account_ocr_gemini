@@ -23,6 +23,12 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 		page.Fields["document_number"] = Observed{State: ObservationFound, Text: fmt.Sprintf("RELATED-%d", i+1)}
 		page.Fields["withholding"] = Observed{State: ObservationFound, Text: "๓๐.๐๐"}
 		page.Fields["withholding_base"] = Observed{State: ObservationFound, Text: "๑,๐๐๐.๐๐"}
+		if i == 0 {
+			for key, value := range map[string]string{"original_invoice_number": "INV-๑๒๓", "original_taxable_base": "๑,๐๐๐.๐๐", "corrected_taxable_base": "๘๐๐.๐๐",
+				"adjustment_base": "๒๐๐.๐๐", "adjustment_vat": "๑๔.๐๐", "adjustment_total": "๒๑๔.๐๐"} {
+				page.Fields[key] = Observed{State: ObservationFound, Text: value}
+			}
+		}
 		ref := PageRef{FileID: "one-pdf", FileNumber: 1, PageNumber: i + 1, ReadID: fmt.Sprintf("page-%d", i+1)}
 		if err := s.putPage(ctx, "shop-a", ref.ReadID, page); err != nil {
 			t.Fatal(err)
@@ -62,7 +68,8 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	ledger := s.jobs.Database().Collection("fixture_ledger")
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for _, row := range []bson.M{
-		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV"},
+		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV",
+			"vats": bson.A{bson.M{"vatdocno": "INV-123", "vatbase": 1000.0, "vatamount": 70.0}}},
 		{"shopid": "shop-a", "guidfixed": "journal-c", "docno": "PV-101", "docdate": now, "updatedat": now, "bookcode": "PV",
 			"taxes": bson.A{bson.M{"taxdocno": "RELATED-2", "details": bson.A{bson.M{"taxbase": 1000.0, "taxamount": 30.0}}}}},
 		{"shopid": "shop-a", "guidfixed": "pending-journal", "docno": "PV-102", "docdate": now, "updatedat": now, "bookcode": "PV", "documentref": "original-group"},
@@ -88,6 +95,7 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 			return map[string]Source{job.Source.GroupID: job.Source}, nil
 		}, Ledger: NewJournalReader(ledger).FindByNumber, OriginalLedger: NewJournalReader(ledger).FindByID,
 		OriginalWithholding: NewJournalReader(ledger).FindWithholdingByID,
+		OriginalAdjustment:  NewJournalReader(ledger).FindAdjustmentByID,
 	}.Register(router.Group("/billscan/api/v1/booking"))
 
 	path := func(doc string) string { return "/jobs/" + job.ID + "/documents/" + doc }
@@ -132,6 +140,12 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	if credit.Status != "linked" || credit.NextAction != "review_credit_adjustment" || credit.Original == nil || credit.Original.ID != "journal-a" || credit.Original.Revision != 1 {
 		t.Fatalf("credit note used an invalid or duplicate link: %+v", credit)
 	}
+	adjustmentPath := path(first) + "/adjustment-check?shopid=shop-a&link_revision=1"
+	preview := requestBooking(router, "GET", adjustmentPath, "accountant", "")
+	var amounts adjustmentCheck
+	if err := json.Unmarshal(preview.Body.Bytes(), &amounts); preview.Code != http.StatusOK || err != nil || amounts.Status != "consistent" || amounts.Amounts == nil || amounts.Amounts.Total != 21400 {
+		t.Fatalf("did not use the linked invoice and selected page's adjustment: %d %s %v", preview.Code, preview.Body, err)
+	}
 	certificate := read(second)
 	if certificate.Status != "select_original" || certificate.NextAction != "review_withholding_evidence" || certificate.Original != nil {
 		t.Fatalf("second document inherited a link or wrong action: %+v", certificate)
@@ -158,6 +172,9 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	}
 	if changed := read(first); changed.Status != "original_changed" {
 		t.Fatalf("revised journal still claims a fresh link: %+v", changed)
+	}
+	if stale := requestBooking(router, "GET", adjustmentPath, "accountant", ""); stale.Code != http.StatusConflict {
+		t.Fatalf("stale journal produced an adjustment preview: %d %s", stale.Code, stale.Body)
 	}
 	selectJournal(first, "journal-a", "PV-100", 1, http.StatusOK)
 	if renewed := read(first); renewed.Status != "linked" || renewed.Original.Revision != 2 {

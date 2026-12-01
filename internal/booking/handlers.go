@@ -34,6 +34,7 @@ type Handlers struct {
 	Ledger              func(context.Context, string, string) ([]LedgerJournal, error)
 	OriginalLedger      func(context.Context, string, string) (LedgerJournal, error)
 	OriginalWithholding func(context.Context, string, string) (LedgerJournal, error)
+	OriginalAdjustment  func(context.Context, string, string) (LedgerJournal, error)
 	AttachmentReader    *EvidenceReader
 	OnLedgerConfirmed   func(shopID string)
 }
@@ -63,6 +64,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 		}
 		if h.OriginalWithholding != nil {
 			routes.GET("/jobs/:id/documents/:document_id/withholding-check", h.withholdingCheck)
+		}
+		if h.OriginalAdjustment != nil {
+			routes.GET("/jobs/:id/documents/:document_id/adjustment-check", h.adjustmentCheck)
 		}
 	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {

@@ -1,7 +1,6 @@
 package booking
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 
@@ -27,36 +26,12 @@ func (h Handlers) withholdingCheck(c *gin.Context) {
 	if !ok {
 		return
 	}
-	job, draft, link := selected.job, selected.draft, selected.link
+	draft := selected.draft
 	if relatedAction(draft.DocumentType) != reviewWithholdingEvidence {
 		writeError(c, ErrRelatedActionRequired)
 		return
 	}
-	ctx := c.Request.Context()
-	if err := h.checkCurrentSource(ctx, job.Source); err != nil {
-		writeError(c, err)
-		return
-	}
-	ledger, err := h.OriginalWithholding(ctx, job.Source.ShopID, link.ID)
-	if errors.Is(err, ErrNotFound) {
-		err = ErrOriginalChanged
-	}
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	current, err := h.originalJournalSnapshot(ctx, job.Source.ShopID, link.ID, ledger)
-	if errors.Is(err, ErrNotFound) || (err == nil && !link.sameJournal(current)) {
-		err = ErrOriginalChanged
-	}
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	latest, err := h.Store.Get(ctx, job.Source.ShopID, job.ID)
-	if err == nil && latest.Revision != job.Revision {
-		err = ErrVersionConflict
-	}
+	ledger, err := h.verifiedLinkedLedger(c.Request.Context(), selected, h.OriginalWithholding)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -79,10 +54,10 @@ func compareWithholding(draft Draft, rows []LedgerWHT) withholdingCheck {
 		result.Status = "unrecorded"
 		return result
 	}
-	number := certificateNumber(draft.Number)
+	number := documentNumberKey(draft.Number)
 	var candidates []LedgerWHT
 	for _, row := range rows {
-		if number != "" && certificateNumber(row.Number) == number {
+		if number != "" && documentNumberKey(row.Number) == number {
 			candidates = append(candidates, row)
 		}
 	}
@@ -108,7 +83,7 @@ func compareWithholding(draft Draft, rows []LedgerWHT) withholdingCheck {
 			}
 		}
 	}
-	if recorded := certificateNumber(row.Number); number != "" && recorded != "" {
+	if recorded := documentNumberKey(row.Number); number != "" && recorded != "" {
 		result.Fields["certificate_number"] = "different"
 		if number == recorded {
 			result.Fields["certificate_number"] = "match"
@@ -122,7 +97,7 @@ func compareWithholding(draft Draft, rows []LedgerWHT) withholdingCheck {
 	return result
 }
 
-func certificateNumber(number string) string {
+func documentNumberKey(number string) string {
 	number = strings.TrimSpace(strings.ToUpper(thaiDigits(number)))
 	if strings.Trim(number, "—–-") == "" {
 		return ""

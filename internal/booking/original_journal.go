@@ -43,6 +43,7 @@ type RelatedDocument struct {
 	CanLink             bool                 `json:"can_link"`
 	CanExport           bool                 `json:"can_export,omitempty"`
 	CanCheckWithholding bool                 `json:"can_check_withholding,omitempty"`
+	CanCheckAdjustment  bool                 `json:"can_check_adjustment,omitempty"`
 	Original            *OriginalJournalLink `json:"original_journal,omitempty"`
 }
 
@@ -110,6 +111,32 @@ func (h Handlers) prepareLinkedDocument(c *gin.Context) (linkedDocument, bool) {
 		return linkedDocument{}, false
 	}
 	return linkedDocument{job: job, draft: draft, link: link}, true
+}
+
+func (h Handlers) verifiedLinkedLedger(ctx context.Context, selected linkedDocument, read func(context.Context, string, string) (LedgerJournal, error)) (LedgerJournal, error) {
+	job, link := selected.job, selected.link
+	if err := h.checkCurrentSource(ctx, job.Source); err != nil {
+		return LedgerJournal{}, err
+	}
+	ledger, err := read(ctx, job.Source.ShopID, link.ID)
+	if errors.Is(err, ErrNotFound) {
+		return LedgerJournal{}, ErrOriginalChanged
+	}
+	if err != nil {
+		return LedgerJournal{}, err
+	}
+	current, err := h.originalJournalSnapshot(ctx, job.Source.ShopID, link.ID, ledger)
+	if errors.Is(err, ErrNotFound) || (err == nil && !link.sameJournal(current)) {
+		return LedgerJournal{}, ErrOriginalChanged
+	}
+	if err != nil {
+		return LedgerJournal{}, err
+	}
+	latest, err := h.Store.Get(ctx, job.Source.ShopID, job.ID)
+	if err == nil && latest.Revision != job.Revision {
+		err = ErrVersionConflict
+	}
+	return ledger, err
 }
 
 func (h Handlers) linkOriginalJournal(c *gin.Context) {
@@ -246,7 +273,8 @@ func (h Handlers) relatedDocumentView(draft Draft, canLink bool, status string, 
 	linked := canLink && status == "linked"
 	return &RelatedDocument{NextAction: action, CanLink: canLink, Status: status, Original: original,
 		CanExport:           linked && h.AttachmentReader != nil,
-		CanCheckWithholding: linked && action == reviewWithholdingEvidence && h.OriginalWithholding != nil}
+		CanCheckWithholding: linked && action == reviewWithholdingEvidence && h.OriginalWithholding != nil,
+		CanCheckAdjustment:  linked && isAdjustmentAction(action) && h.OriginalAdjustment != nil}
 }
 
 func (h Handlers) presentRelatedDocument(ctx context.Context, job Job, draft *Draft) {

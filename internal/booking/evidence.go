@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,7 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const evidenceSchemaVersion = "2"
+const evidenceSchemaVersion = "3"
 
 const (
 	ObservationFound    = "found"
@@ -33,6 +34,7 @@ var (
 		"buyer_name", "buyer_tax_id", "buyer_branch",
 		"currency", "subtotal", "vat", "withholding", "withholding_base", "total", "payment", "items",
 	}
+	adjustmentFieldNames = []string{"original_invoice_number", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total"}
 )
 
 type Media struct {
@@ -96,11 +98,18 @@ func decodePage(data []byte) (ExtractedPage, error) {
 }
 
 func (p ExtractedPage) valid() bool {
-	if len(p.Fields) != len(evidenceFieldNames) || p.InputTokens < 0 || p.OutputTokens < 0 || p.TotalTokens < 0 {
+	if p.InputTokens < 0 || p.OutputTokens < 0 || p.TotalTokens < 0 {
 		return false
 	}
 	for _, name := range evidenceFieldNames {
-		field := p.Fields[name]
+		if _, ok := p.Fields[name]; !ok {
+			return false
+		}
+	}
+	for name, field := range p.Fields {
+		if !slices.Contains(evidenceFieldNames, name) && !slices.Contains(adjustmentFieldNames, name) {
+			return false
+		}
 		limit := 512
 		if name == "items" {
 			limit = 8 << 10

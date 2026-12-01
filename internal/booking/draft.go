@@ -46,6 +46,7 @@ type Draft struct {
 	Advice          shopbrain.BookingAdvice `bson:"advice" json:"advice"`
 	VAT             TaxReview               `bson:"vat_review" json:"vat_review"`
 	WHT             TaxReview               `bson:"withholding_review" json:"withholding_review"`
+	Adjustment      *AdjustmentEvidence     `bson:"adjustment,omitempty" json:"-"`
 	Review          *DraftReview            `bson:"-" json:"review,omitempty"`
 	Save            *SaveAttempt            `bson:"-" json:"save,omitempty"`
 	CanRecalculate  bool                    `bson:"-" json:"can_recalculate"`
@@ -168,6 +169,9 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 	draft.Number, draft.DocumentType, draft.Currency, draft.TotalSatang = bill.Number, bill.DocumentType, bill.Currency, bill.TotalSatang
 	draft.VAT = taxReview(bill.VATSatang, bill.SubtotalSatang)
 	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase)
+	if isAdjustmentAction(relatedAction(bill.DocumentType)) {
+		draft.Adjustment = &facts.adjustment
+	}
 	if grouped || !facts.mixed {
 		draft.DocumentID = documentID
 	}

@@ -120,6 +120,14 @@ func (r JournalReader) FindWithholdingByID(ctx context.Context, shopID, journalI
 	return r.findActiveByID(ctx, shopID, journalID, fields)
 }
 
+func (r JournalReader) FindAdjustmentByID(ctx context.Context, shopID, journalID string) (LedgerJournal, error) {
+	fields := maps.Clone(originalJournalFields)
+	for _, field := range []string{"vats.vatdocno", "vats.vatbase", "vats.exceptvat"} {
+		fields[field] = 1
+	}
+	return r.findActiveByID(ctx, shopID, journalID, fields)
+}
+
 func (r JournalReader) findActiveByID(ctx context.Context, shopID, journalID string, fields bson.M) (LedgerJournal, error) {
 	// A secondary can still show a journal that was just revised or deleted.
 	primary, err := r.journals.Clone(options.Collection().SetReadPreference(readpref.Primary()))
