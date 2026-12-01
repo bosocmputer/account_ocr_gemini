@@ -32,6 +32,19 @@ type BookingHoldoutSummary struct {
 	FileTypes          map[string]int `json:"file_types_by_group"`
 }
 
+type HoldoutDocumentTraits struct {
+	Direction, FileType string
+	HasVAT, HasWHT      bool
+}
+
+func HoldoutTraits(journal Journal, group ImageGroup) HoldoutDocumentTraits {
+	direction := billKindForParty(counterparty(journal).Kind)
+	if direction == "" {
+		direction = "unknown"
+	}
+	return HoldoutDocumentTraits{direction, holdoutFileType(group), len(journal.Vats) > 0, len(journal.Taxes) > 0}
+}
+
 // SelectBookingHoldout freezes visible journal revisions at cutoff. The
 // selected documents are candidates for accounting review and OCR evaluation.
 func SelectBookingHoldout(journals []Journal, groups map[string]ImageGroup, cutoff time.Time) BookingHoldout {
@@ -101,19 +114,16 @@ func SelectBookingHoldout(journals []Journal, groups map[string]ImageGroup, cuto
 		default:
 			result.Documents = append(result.Documents, journal)
 			group := groups[groupID]
-			result.Summary.FileTypes[holdoutFileType(group)]++
+			traits := HoldoutTraits(journal, group)
+			result.Summary.FileTypes[traits.FileType]++
 			if len(group.ImageReferences) > 1 {
 				result.Summary.MultipleFiles++
 			}
-			direction := billKindForParty(counterparty(journal).Kind)
-			if direction == "" {
-				direction = "unknown"
-			}
-			result.Summary.Directions[direction]++
-			if len(journal.Vats) > 0 {
+			result.Summary.Directions[traits.Direction]++
+			if traits.HasVAT {
 				result.Summary.WithVAT++
 			}
-			if len(journal.Taxes) > 0 {
+			if traits.HasWHT {
 				result.Summary.WithWithholding++
 			}
 		}

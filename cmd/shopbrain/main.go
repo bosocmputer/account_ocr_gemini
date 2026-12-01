@@ -36,7 +36,10 @@ func main() {
 	minConsFmt := flag.Float64("min-consistency-format", def.MinConsistencyFormat, "same bar for L4 (docformat + book)")
 	holdout := flag.String("holdout-cutoff", "", "report aggregate booking evaluation candidates at a Bangkok date (YYYY-MM-DD); writes no files")
 	evaluate := flag.String("evaluate-holdout", "", "measure the booking flow against a reviewed JSON manifest")
-	pageLimit := flag.Int("holdout-pages", 0, "maximum Gemini OCR page calls for -evaluate-holdout")
+	prepare := flag.String("prepare-holdout", "", "write private originals and review labels to a new directory without calling Gemini")
+	pageLimit := flag.Int("holdout-pages", 0, "maximum original pages to prepare or Gemini OCR calls to make")
+	holdoutDocuments := flag.Int("holdout-documents-per-shop", 2, "maximum documents to prepare per shop")
+	holdoutChecks := flag.Int("holdout-checks-per-shop", 20, "maximum original groups to try downloading per shop")
 	proposalLimit := flag.Int("holdout-proposals", 0, "maximum Gemini fallback calls for -evaluate-holdout")
 	serve := flag.String("serve", "", "instead of writing files, serve only the shop-brain HTTP routes on this address (e.g. :18299) for testing; needs MAIN_API_URL")
 	flag.Parse()
@@ -45,8 +48,11 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if *evaluate != "" && (*serve != "" || *shops != "" || *holdout != "" || *pageLimit <= 0 || *proposalLimit < 0) {
+	if *evaluate != "" && (*serve != "" || *shops != "" || *holdout != "" || *prepare != "" || *pageLimit <= 0 || *proposalLimit < 0) {
 		log.Fatal("-evaluate-holdout requires -holdout-pages and uses the shop IDs and cutoff dates in the manifest")
+	}
+	if *prepare != "" && (*holdout == "" || *pageLimit <= 0 || *holdoutDocuments <= 0 || *holdoutChecks <= 0) {
+		log.Fatal("-prepare-holdout requires -shop, -holdout-cutoff and positive page, document and source check limits")
 	}
 	var cutoff time.Time
 	if *holdout != "" {
@@ -83,6 +89,12 @@ func main() {
 	}
 
 	ids := strings.Split(*shops, ",")
+	if *prepare != "" {
+		if err := prepareBookingHoldout(*prepare, ids, cutoff, *pageLimit, *holdoutDocuments, *holdoutChecks); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if !cutoff.IsZero() {
 		if err := runHoldout(ids, cutoff); err != nil {
 			log.Fatal(err)

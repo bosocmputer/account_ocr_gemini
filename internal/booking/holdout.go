@@ -76,6 +76,26 @@ type HoldoutLimits struct {
 	Pages, Proposals int
 }
 
+type HoldoutFileInfo struct {
+	Digest string
+	Type   string
+	Pages  int
+}
+
+// InspectHoldoutFile identifies the exact bytes and page count before review.
+func InspectHoldoutFile(ctx context.Context, data []byte) (HoldoutFileInfo, error) {
+	media, err := supportedMedia(data)
+	if err != nil {
+		return HoldoutFileInfo{}, err
+	}
+	pages, err := openMediaPages(ctx, media)
+	if err != nil {
+		return HoldoutFileInfo{}, err
+	}
+	defer pages.close()
+	return HoldoutFileInfo{Digest: fileDigest(data), Type: media.Type, Pages: pages.count}, nil
+}
+
 type HoldoutEvaluator struct {
 	Extract func(context.Context, Media) (ExtractedPage, error)
 	Drafts  DraftService

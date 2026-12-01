@@ -12,10 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bosocmputer/account_ocr_gemini/configs"
 	"github.com/bosocmputer/account_ocr_gemini/internal/booking"
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
-	"github.com/bosocmputer/account_ocr_gemini/internal/storage"
 )
 
 type evaluationDocument struct {
@@ -91,11 +89,10 @@ func runBookingEvaluation(path string, pageLimit, proposalLimit int) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	groupCollection := configs.DOCUMENT_IMAGE_GROUP_COLLECTION
-	if groupCollection == "" {
-		groupCollection = "documentImageGroups"
+	catalog, err := holdoutCatalog()
+	if err != nil {
+		return err
 	}
-	catalog := booking.NewCatalog(storage.GetMongoDB().Collection(groupCollection), host)
 	fetcher := booking.NewBlobFetcher(catalog)
 	brains, cases := make(map[string]*shopbrain.Brain), []booking.HoldoutCase{}
 	bangkok := time.FixedZone("ICT", 7*60*60)
