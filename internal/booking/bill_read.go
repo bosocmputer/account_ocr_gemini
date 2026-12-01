@@ -13,7 +13,9 @@ import (
 
 type billRead struct {
 	mixed, unreadable, amountConflict bool
-	whtBase                           *int64
+	totalReported, whtMultiple        bool
+	whtBase, vatBase, vatExempt       *int64
+	netPayable, retention             *int64
 	adjustment                        AdjustmentEvidence
 	payment                           PaymentEvidence
 }
@@ -44,6 +46,8 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 		}
 		facts.adjustment.observe(page.Fields)
 		facts.payment.observe(page.Fields)
+		withholdingBreakdown := page.Fields["withholding_breakdown"].State
+		facts.whtMultiple = facts.whtMultiple || withholdingBreakdown == ObservationFound || withholdingBreakdown == ObservationUnclear
 		for _, name := range []string{
 			"document_number", "document_date", "document_type", "seller_name", "seller_tax_id",
 			"buyer_name", "buyer_tax_id", "currency", "payment",
@@ -61,17 +65,18 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 				facts.mixed = true
 			}
 		}
-		for _, name := range []string{"total", "vat", "withholding", "subtotal", "withholding_base"} {
+		for _, name := range []string{"total", "vat", "withholding", "subtotal", "withholding_base",
+			"vat_taxable_base", "vat_exempt_base", "net_payable", "retention"} {
 			field := page.Fields[name]
 			if field.State != ObservationFound {
 				continue
 			}
-			if n, ok := parseSatang(field.Text); ok {
-				if old := amounts[name]; old != nil && *old != n {
-					facts.amountConflict = true
-				} else {
-					amounts[name] = &n
-				}
+			facts.totalReported = facts.totalReported || name == "total"
+			n, ok := parseObservedAmount(name, field.Text)
+			if old := amounts[name]; !ok || (old != nil && *old != n) {
+				facts.amountConflict = true
+			} else {
+				amounts[name] = &n
 			}
 		}
 		if items := page.Fields["items"]; items.State == ObservationFound {
@@ -90,6 +95,11 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 		bill.TotalSatang = *amount
 	}
 	facts.whtBase = amounts["withholding_base"]
+	if facts.whtMultiple {
+		facts.whtBase = nil
+	}
+	facts.vatBase, facts.vatExempt = amounts["vat_taxable_base"], amounts["vat_exempt_base"]
+	facts.netPayable, facts.retention = amounts["net_payable"], amounts["retention"]
 	facts.payment.Date = bill.Date
 	return bill, facts, nil
 }
@@ -114,6 +124,23 @@ func limitFact(value string, maxChars int) string {
 }
 
 var printedMoney = regexp.MustCompile(`^(-?)([0-9]+|[0-9]{1,3}(,[0-9]{3})+)(\.([0-9]{1,2}))?$`)
+
+func parseObservedAmount(name, value string) (int64, bool) {
+	value = strings.ReplaceAll(value, "−", "-")
+	deduction := name == "withholding" || name == "retention"
+	if deduction {
+		value = strings.TrimSpace(value)
+		value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "฿"), "บาท"))
+		if strings.HasPrefix(value, "(") && strings.HasSuffix(value, ")") {
+			value = value[1 : len(value)-1]
+		}
+	}
+	amount, ok := parseSatang(value)
+	if deduction && amount < 0 {
+		amount = -amount
+	}
+	return amount, ok
+}
 
 func parseSatang(value string) (int64, bool) {
 	value = strings.TrimSpace(thaiDigits(value))

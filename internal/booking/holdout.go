@@ -283,9 +283,10 @@ func holdoutOCRMatch(name string, want, got Observed) bool {
 	switch name {
 	case "document_date":
 		return billDate(want.Text) != "" && billDate(want.Text) == billDate(got.Text)
-	case "subtotal", "vat", "withholding", "withholding_base", "total", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total", "paid_amount":
-		a, aOK := parseSatang(strings.ReplaceAll(want.Text, "−", "-"))
-		b, bOK := parseSatang(strings.ReplaceAll(got.Text, "−", "-"))
+	case "subtotal", "vat", "withholding", "withholding_base", "total", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total", "paid_amount",
+		"vat_taxable_base", "vat_exempt_base", "net_payable", "retention":
+		a, aOK := parseObservedAmount(name, want.Text)
+		b, bOK := parseObservedAmount(name, got.Text)
 		return aOK && bOK && a == b
 	case "document_number", "seller_tax_id", "buyer_tax_id", "original_invoice_number", "payment_reference", "payment_invoice_number":
 		return documentNumberKey(want.Text) == documentNumberKey(got.Text)

@@ -25,9 +25,17 @@ const (
 var ErrMoreDrafts = errors.New("booking has more grouped drafts to generate")
 
 type TaxReview struct {
-	State        string `bson:"state" json:"state"`
-	AmountSatang *int64 `bson:"amount_satang,omitempty" json:"amount_satang,omitempty"`
-	BaseSatang   *int64 `bson:"base_satang,omitempty" json:"base_satang,omitempty"`
+	State         string `bson:"state" json:"state"`
+	AmountSatang  *int64 `bson:"amount_satang,omitempty" json:"amount_satang,omitempty"`
+	BaseSatang    *int64 `bson:"base_satang,omitempty" json:"base_satang,omitempty"`
+	ExemptSatang  *int64 `bson:"exempt_satang,omitempty" json:"exempt_satang,omitempty"`
+	MultipleRates bool   `bson:"multiple_rates,omitempty" json:"multiple_rates,omitempty"`
+}
+
+type SettlementReview struct {
+	NetPayable      *int64 `bson:"net_payable_satang,omitempty" json:"net_payable_satang,omitempty"`
+	Retention       *int64 `bson:"retention_satang,omitempty" json:"retention_satang,omitempty"`
+	GrossCalculated bool   `bson:"gross_calculated,omitempty" json:"gross_calculated,omitempty"`
 }
 
 type Draft struct {
@@ -43,6 +51,7 @@ type Draft struct {
 	DocumentType    string                  `bson:"document_type,omitempty" json:"document_type,omitempty"`
 	Currency        string                  `bson:"currency,omitempty" json:"currency,omitempty"`
 	TotalSatang     int64                   `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
+	Settlement      *SettlementReview       `bson:"settlement,omitempty" json:"settlement,omitempty"`
 	Advice          shopbrain.BookingAdvice `bson:"advice" json:"advice"`
 	VAT             TaxReview               `bson:"vat_review" json:"vat_review"`
 	WHT             TaxReview               `bson:"withholding_review" json:"withholding_review"`
@@ -180,13 +189,31 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 }
 
 func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
+	related := relatedAction(bill.DocumentType)
+	if facts.netPayable != nil || facts.retention != nil {
+		draft.Settlement = &SettlementReview{NetPayable: facts.netPayable, Retention: facts.retention}
+		if related == "" && !facts.mixed && !facts.unreadable && !facts.amountConflict {
+			if gross := facts.reconciledGross(bill); gross > 0 {
+				bill.TotalSatang, draft.Settlement.GrossCalculated = gross, true
+			}
+		}
+	}
 	draft.Number, draft.DocumentType, draft.Currency, draft.TotalSatang = bill.Number, bill.DocumentType, bill.Currency, bill.TotalSatang
-	draft.VAT = taxReview(bill.VATSatang, bill.SubtotalSatang)
+	vatBase := facts.vatBase
+	if vatBase == nil && observedSatang(facts.vatExempt) == 0 {
+		vatBase = bill.SubtotalSatang
+	}
+	draft.VAT = taxReview(bill.VATSatang, vatBase)
+	draft.VAT.ExemptSatang = facts.vatExempt
 	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase)
-	if isAdjustmentAction(relatedAction(bill.DocumentType)) {
+	draft.WHT.MultipleRates = facts.whtMultiple
+	if facts.whtMultiple {
+		draft.WHT.State = DraftInformation
+	}
+	if isAdjustmentAction(related) {
 		draft.Adjustment = &facts.adjustment
 	}
-	if relatedAction(bill.DocumentType) == reviewPaymentEvidence {
+	if related == reviewPaymentEvidence {
 		draft.Payment = &facts.payment
 	}
 	return s.decide(ctx, draft, bill, facts)
@@ -221,6 +248,14 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		draft.State, draft.Reason = DraftInformation, "observed_total_needs_review"
 		draft.Advice.Question = "ยอดก่อนภาษีกับ VAT ไม่ตรงยอดรวม กรุณาตรวจยอดก่อนหัก ณ ที่จ่าย"
 		return nil
+	case !facts.settlementFits(bill.TotalSatang, bill.WHTSatang):
+		draft.State, draft.Reason = DraftInformation, "observed_settlement_needs_review"
+		draft.Advice.Question = "ยอดก่อนหักกับยอดสุทธิและยอดหักไม่สอดคล้องกัน กรุณาเทียบต้นฉบับก่อนลงบัญชี"
+		return nil
+	case observedSatang(facts.retention) > 0:
+		draft.State, draft.Reason = DraftInformation, "retention_requires_review"
+		draft.Advice.Question = "พบเงินประกันผลงาน กรุณายืนยันบัญชีเงินประกันและยอดสุทธิก่อนลงบัญชี"
+		return nil
 	}
 	advice, err := s.Advise(ctx, draft.Source.ShopID, bill)
 	if err != nil {
@@ -244,12 +279,14 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	default:
 		draft.State = DraftReady
 	}
-	if advice.VAT != nil && taxMatches(draft.VAT, advice.VAT.VatRate) && *draft.VAT.BaseSatang+*draft.VAT.AmountSatang == bill.TotalSatang {
+	exempt := observedSatang(draft.VAT.ExemptSatang)
+	if advice.VAT != nil && exempt >= 0 && taxMatches(draft.VAT, advice.VAT.VatRate) &&
+		*draft.VAT.BaseSatang+*draft.VAT.AmountSatang+exempt == bill.TotalSatang {
 		draft.VAT.State = DraftReady
 	} else if draft.VAT.State == TaxNotApplicable && advice.VAT != nil && advice.VAT.VatRate > 0 {
 		draft.VAT.State = DraftInformation
 	}
-	if advice.WHT != nil && taxMatches(draft.WHT, advice.WHT.TaxRate) {
+	if !draft.WHT.MultipleRates && advice.WHT != nil && taxMatches(draft.WHT, advice.WHT.TaxRate) {
 		draft.WHT.State = DraftReady
 	} else if draft.WHT.State == TaxNotApplicable && advice.WHT != nil && advice.WHT.TaxRate > 0 {
 		draft.WHT.State = DraftInformation
@@ -272,6 +309,37 @@ func consistentBillTotal(bill shopbrain.BookingBill) bool {
 	}
 	diff := *bill.VATSatang + *bill.SubtotalSatang - bill.TotalSatang
 	return *bill.VATSatang >= 0 && *bill.SubtotalSatang >= 0 && diff >= -1 && diff <= 1
+}
+
+func (r billRead) reconciledGross(bill shopbrain.BookingBill) int64 {
+	if r.totalReported || bill.TotalSatang != 0 || r.netPayable == nil || bill.SubtotalSatang == nil || bill.VATSatang == nil ||
+		*bill.SubtotalSatang <= 0 || *bill.VATSatang < 0 {
+		return 0
+	}
+	gross := *bill.SubtotalSatang + *bill.VATSatang
+	if !r.settlementFits(gross, bill.WHTSatang) {
+		return 0
+	}
+	return gross
+}
+
+func (r billRead) settlementFits(gross int64, withholding *int64) bool {
+	deductions := observedSatang(withholding) + observedSatang(r.retention)
+	if deductions < 0 || deductions > gross {
+		return false
+	}
+	if r.netPayable == nil {
+		return true
+	}
+	difference := gross - deductions - *r.netPayable
+	return *r.netPayable >= 0 && difference >= -1 && difference <= 1
+}
+
+func observedSatang(amount *int64) int64 {
+	if amount == nil {
+		return 0
+	}
+	return *amount
 }
 
 func taxReview(amount, base *int64) TaxReview {
