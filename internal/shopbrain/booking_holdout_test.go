@@ -1,0 +1,63 @@
+package shopbrain
+
+import (
+	"reflect"
+	"testing"
+	"time"
+)
+
+func TestBookingHoldoutFreezesHistoryAtSaveTimeAndExcludesSharedFiles(t *testing.T) {
+	day := func(d int) time.Time { return time.Date(2026, 11, d, 0, 0, 0, 0, time.UTC) }
+	cutoff := day(15)
+	newJournal := func(id, group string, created, updated time.Time) Journal {
+		return Journal{GuidFixed: id, DocumentRef: group, CreatedAt: created, UpdatedAt: updated, DocDate: day(1)}
+	}
+	group := func(id, ref, uri string) ImageGroup {
+		return ImageGroup{GuidFixed: id, ImageReferences: []rawImageRef{{DocumentImageGUID: ref, ImageURI: uri}}}
+	}
+	groups := map[string]ImageGroup{
+		"invoice":           group("invoice", "shared-image", "https://store.invalid/docs/A.pdf?opaque=first"),
+		"same-image":        group("same-image", "shared-image", "https://store.invalid/docs/B.pdf"),
+		"same-uri":          group("same-uri", "different-image", "https://STORE.invalid/docs/A.pdf?opaque=second"),
+		"case-sensitive":    group("case-sensitive", "case-sensitive-image", "https://store.invalid/docs/a.pdf"),
+		"multiple-journals": group("multiple-journals", "many-image", "https://store.invalid/docs/many.png"),
+		"two-eras":          group("two-eras", "early-and-late", "https://store.invalid/docs/overlap.png"),
+		"repeated-later":    group("repeated-later", "repeated", "https://store.invalid/docs/repeat.png"),
+		"repeat-copy":       group("repeat-copy", "repeated", "https://store.invalid/docs/copied.png"),
+	}
+	journals := []Journal{
+		newJournal("clean", "", day(10), day(11)),
+		newJournal("same-group", "two-eras", day(10), day(11)),
+		newJournal("copy-guid", "same-image", day(10), day(11)),
+		newJournal("copy-url", "same-uri", day(10), day(11)),
+		newJournal("different-file", "case-sensitive", day(10), day(11)),
+		newJournal("edited-too-late", "", day(10), cutoff),
+		newJournal("unknown-save-time", "", time.Time{}, day(12)),
+		newJournal("held", "invoice", cutoff, day(16)),
+		newJournal("shared-with-early", "two-eras", day(16), day(17)),
+		newJournal("shared-1", "multiple-journals", day(16), day(17)),
+		newJournal("shared-2", "multiple-journals", day(17), day(18)),
+		newJournal("duplicate-1", "repeated-later", day(16), day(17)),
+		newJournal("duplicate-2", "repeat-copy", day(17), day(18)),
+		newJournal("no-image", "missing", day(17), day(18)),
+	}
+	result := SelectBookingHoldout(journals, groups, cutoff)
+	ids := func(items []Journal) []string {
+		got := make([]string, 0, len(items))
+		for _, j := range items {
+			got = append(got, j.GuidFixed)
+		}
+		return got
+	}
+	if got := ids(result.History); !reflect.DeepEqual(got, []string{"clean", "different-file"}) {
+		t.Fatalf("history contains late work or duplicate image references: %v", got)
+	}
+	if got := ids(result.Documents); !reflect.DeepEqual(got, []string{"held"}) {
+		t.Fatalf("heldout expected one unambiguous dated document: %v", got)
+	}
+	s := result.Summary
+	if s.HistoryRows != 2 || s.ReadyGroups != 1 || s.HistoryDuplicates != 3 || s.LateEdits != 1 || s.MissingSavedAt != 1 ||
+		s.AmbiguousGroups != 2 || s.DuplicateGroups != 2 || s.UnavailableSources != 1 || s.FileTypes["pdf"] != 1 {
+		t.Fatalf("accounting of excluded and eligible documents is incorrect: %+v", s)
+	}
+}

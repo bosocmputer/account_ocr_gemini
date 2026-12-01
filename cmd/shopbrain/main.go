@@ -34,6 +34,7 @@ func main() {
 	def := shopbrain.DefaultOptions(time.Now())
 	minCons := flag.Float64("min-consistency", def.MinConsistency, "only predict from a key whose leading shape has at least this share (L1–L3)")
 	minConsFmt := flag.Float64("min-consistency-format", def.MinConsistencyFormat, "same bar for L4 (docformat + book)")
+	holdout := flag.String("holdout-cutoff", "", "report aggregate booking evaluation candidates at a Bangkok date (YYYY-MM-DD); writes no files")
 	serve := flag.String("serve", "", "instead of writing files, serve only the shop-brain HTTP routes on this address (e.g. :18299) for testing; needs MAIN_API_URL")
 	flag.Parse()
 
@@ -41,12 +42,24 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	var cutoff time.Time
+	if *holdout != "" {
+		var err error
+		cutoff, err = time.ParseInLocation(time.DateOnly, *holdout, time.FixedZone("ICT", 7*60*60))
+		if err != nil || *serve != "" || strings.TrimSpace(*shops) == "" {
+			log.Fatal("-holdout-cutoff requires YYYY-MM-DD and -shop and cannot be combined with -serve")
+		}
+	}
 	configs.MONGO_URI = os.Getenv("MONGO_URI")
 	configs.MONGO_DB_NAME = os.Getenv("MONGO_DB_NAME")
+	configs.DOCUMENT_IMAGE_GROUP_COLLECTION = os.Getenv("DOCUMENT_IMAGE_GROUP_COLLECTION")
 	if configs.MONGO_URI == "" || configs.MONGO_DB_NAME == "" {
 		log.Fatal("set MONGO_URI and MONGO_DB_NAME in the environment")
 	}
 	if err := storage.InitMongoDB(); err != nil {
+		if !cutoff.IsZero() {
+			log.Fatalf("holdout database connection failed (%T)", err)
+		}
 		log.Fatal(err)
 	}
 	defer storage.CloseMongoDB()
@@ -57,6 +70,12 @@ func main() {
 	}
 
 	ids := strings.Split(*shops, ",")
+	if !cutoff.IsZero() {
+		if err := runHoldout(ids, cutoff); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	failed := 0
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
@@ -71,6 +90,32 @@ func main() {
 	if failed > 0 {
 		os.Exit(1)
 	}
+}
+
+func runHoldout(ids []string, cutoff time.Time) error {
+	report := struct {
+		Cutoff time.Time       `json:"cutoff"`
+		Shops  []holdoutReport `json:"shops"`
+	}{Cutoff: cutoff}
+	for i, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return fmt.Errorf("shop %d: missing shop ID", i+1)
+		}
+		journals, groups, decodeErrors, err := shopbrain.LoadJournals(context.Background(), id)
+		if err != nil {
+			return fmt.Errorf("shop %d: holdout ledger read failed (%T)", i+1, err)
+		}
+		selection := shopbrain.SelectBookingHoldout(journals, groups, cutoff)
+		report.Shops = append(report.Shops, holdoutReport{i + 1, decodeErrors, selection.Summary})
+	}
+	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+type holdoutReport struct {
+	ShopNumber   int                             `json:"shop_number"`
+	DecodeErrors int                             `json:"decode_errors"`
+	Selection    shopbrain.BookingHoldoutSummary `json:"selection"`
 }
 
 func run(shopID, outDir, format, prevPath string, halfLife, minCons, minConsFmt float64, many bool) error {
