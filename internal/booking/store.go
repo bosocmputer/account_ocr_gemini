@@ -52,10 +52,10 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 }
 
 func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, error) {
-	return s.submit(ctx, source, now, nil)
+	return s.submit(ctx, source, now, nil, false)
 }
 
-func (s *Store) submit(ctx context.Context, source Source, now time.Time, origin *JobOrigin) (Job, error) {
+func (s *Store) submit(ctx context.Context, source Source, now time.Time, origin *JobOrigin, interactive bool) (Job, error) {
 	if !source.valid() {
 		return Job{}, ErrInput
 	}
@@ -67,13 +67,19 @@ func (s *Store) submit(ctx context.Context, source Source, now time.Time, origin
 		Revision: 1, CreatedAt: now, UpdatedAt: now, NextAttemptAt: &now,
 		Events: []Event{{Sequence: 1, Stage: StageEvidence, Status: StatusQueued, At: now}},
 	}
+	update := bson.M{"$setOnInsert": queued}
+	if interactive {
+		// Promotion changes future scheduling without advancing the stage or
+		// invalidating the lease of a worker already processing this source.
+		update["$set"] = bson.M{"interactive": true}
+	}
 	var actual Job
-	err := s.jobs.FindOneAndUpdate(ctx, filter, bson.M{"$setOnInsert": queued},
-		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Decode(&actual)
+	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)
+	err := s.jobs.FindOneAndUpdate(ctx, filter, update, opts).Decode(&actual)
 	if mongo.IsDuplicateKeyError(err) {
 		// Another caller may have inserted the same source between the
-		// upsert's search and insert. Always return that persisted job.
-		err = s.jobs.FindOne(ctx, filter).Decode(&actual)
+		// upsert's search and insert. Apply any promotion to that job.
+		err = s.jobs.FindOneAndUpdate(ctx, filter, update, opts.SetUpsert(false)).Decode(&actual)
 	}
 	if err == nil && actual.ID == queued.ID {
 		s.logJobEvent(ctx, actual, queued.Events[0])
@@ -101,10 +107,10 @@ func (s *Store) Get(ctx context.Context, shopID, jobID string) (Job, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, shopID string, now time.Time, duration time.Duration) (Lease, error) {
-	return s.claim(ctx, shopID, "", now, duration)
+	return s.claim(ctx, shopID, "", anyLane, now, duration)
 }
 
-func dueJobs(now time.Time, stage Stage) bson.M {
+func dueJobs(now time.Time, stage Stage, lane queueLane) bson.M {
 	filter := bson.M{"$or": bson.A{
 		bson.M{"status": bson.M{"$in": []Status{StatusQueued, StatusRetryWait}}, "next_attempt_at": bson.M{"$lte": now}},
 		bson.M{"status": StatusRunning, "lease_until": bson.M{"$lte": now}},
@@ -114,15 +120,16 @@ func dueJobs(now time.Time, stage Stage) bson.M {
 	} else {
 		filter["stage"] = bson.M{"$in": []Stage{StageEvidence, StageDraft}}
 	}
+	lane.filter(filter)
 	return filter
 }
 
-func (s *Store) claim(ctx context.Context, shopID string, stage Stage, now time.Time, duration time.Duration) (Lease, error) {
+func (s *Store) claim(ctx context.Context, shopID string, stage Stage, lane queueLane, now time.Time, duration time.Duration) (Lease, error) {
 	if !identifier.MatchString(shopID) || duration < time.Millisecond {
 		return Lease{}, ErrInput
 	}
 	now = now.UTC()
-	due := dueJobs(now, stage)
+	due := dueJobs(now, stage, lane)
 	due["shopid"] = shopID
 	sort := bson.D{{Key: "created_at", Value: 1}, {Key: "job_id", Value: 1}}
 	for range 8 {
@@ -139,6 +146,7 @@ func (s *Store) claim(ctx context.Context, shopID string, stage Stage, now time.
 		}
 		filter := jobScope(shopID, job.ID)
 		filter["revision"] = job.Revision
+		lane.filter(filter)
 		update := bson.M{
 			"$set":   bson.M{"status": StatusRunning, "updated_at": now, "lease_until": now.Add(duration)},
 			"$unset": bson.M{"next_attempt_at": ""},
@@ -153,7 +161,7 @@ func (s *Store) claim(ctx context.Context, shopID string, stage Stage, now time.
 			if job.NextAttemptAt != nil {
 				wait := max(0, now.Sub(*job.NextAttemptAt))
 				extra = append(extra, slog.Int64("queue_ms", wait.Milliseconds()))
-				s.Instrumentation.queueWait(jobTraceContext(ctx, claimed), job.Stage, wait)
+				s.Instrumentation.queueWait(jobTraceContext(ctx, claimed), claimed, wait)
 			}
 			s.logJobEvent(ctx, claimed, event, extra...)
 		}

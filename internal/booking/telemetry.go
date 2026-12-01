@@ -37,6 +37,7 @@ func (s *Store) logJobEvent(ctx context.Context, job Job, event Event, extra ...
 	}
 	fields := append(bookingJobAttributes(job),
 		slog.String("stage", string(event.Stage)),
+		slog.Bool("interactive", job.Interactive),
 		slog.Int64("sequence", event.Sequence),
 		slog.Int64("attempt", event.Attempt),
 		slog.String("status", string(event.Status)),
@@ -59,11 +60,11 @@ func (s *Store) logJobEvent(ctx context.Context, job Job, event Event, extra ...
 	s.Logger.LogAttrs(ctx, level, "booking_job_event", append(fields, extra...)...)
 }
 
-func (s *Store) logIntake(ctx context.Context, origin JobOrigin, outcome Outcome) {
+func (s *Store) logIntake(ctx context.Context, origin JobOrigin, outcome Outcome, interactive bool) {
 	if s.Logger == nil {
 		return
 	}
-	fields := []slog.Attr{slog.String("batch_id", origin.BatchID), slog.String("request_id", origin.RequestID)}
+	fields := []slog.Attr{slog.String("batch_id", origin.BatchID), slog.String("request_id", origin.RequestID), slog.Bool("interactive", interactive)}
 	if outcome.JobID != "" {
 		fields = append(fields, slog.String("job_id", outcome.JobID))
 	}

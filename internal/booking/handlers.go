@@ -71,7 +71,10 @@ func (h Handlers) submit(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	batch, err := h.Store.BeginBatch(ctx, req.ShopID, req.SubmissionID, req.Groups, time.Now())
+	// The single-document review sends one group. Uploads and batch recovery
+	// opt into retry_unready even when only one member needs to be sent.
+	interactive := len(req.Groups) == 1 && !req.RetryUnready
+	batch, err := h.Store.beginBatch(ctx, req.ShopID, req.SubmissionID, req.Groups, interactive, time.Now())
 	if err != nil {
 		writeError(c, err)
 		return
@@ -135,7 +138,7 @@ func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[stri
 		case group.Version != "" && group.Version != strings.ToLower(source.Version):
 			outcome.ErrorCode = "source_changed"
 		default:
-			job, err := h.Store.submit(ctx, source, time.Now(), &origin)
+			job, err := h.Store.submit(ctx, source, time.Now(), &origin, batch.Interactive)
 			if err != nil {
 				return err
 			}
@@ -144,7 +147,7 @@ func (h Handlers) acceptMissing(ctx context.Context, batch Batch, known map[stri
 		if err := h.Store.recordOutcome(ctx, batch, outcome); err != nil {
 			return err
 		}
-		h.Store.logIntake(ctx, origin, outcome)
+		h.Store.logIntake(ctx, origin, outcome, batch.Interactive)
 	}
 	return nil
 }

@@ -62,11 +62,12 @@ type Event struct {
 }
 
 type Job struct {
-	ID     string     `bson:"job_id" json:"job_id"`
-	Source Source     `bson:",inline" json:"source"`
-	Status Status     `bson:"status" json:"status"`
-	Stage  Stage      `bson:"stage" json:"stage"`
-	Origin *JobOrigin `bson:"origin,omitempty" json:"-"`
+	ID          string     `bson:"job_id" json:"job_id"`
+	Source      Source     `bson:",inline" json:"source"`
+	Status      Status     `bson:"status" json:"status"`
+	Stage       Stage      `bson:"stage" json:"stage"`
+	Origin      *JobOrigin `bson:"origin,omitempty" json:"-"`
+	Interactive bool       `bson:"interactive,omitempty" json:"interactive"`
 
 	Attempt      int64     `bson:"attempt" json:"attempt"`
 	StageAttempt int64     `bson:"stage_attempt" json:"stage_attempt"`

@@ -35,6 +35,7 @@ type Batch struct {
 	Groups       []GroupRequest `bson:"groups" json:"-"`
 	Outcomes     []Outcome      `bson:"outcomes" json:"outcomes"`
 	CreatedAt    time.Time      `bson:"created_at" json:"created_at"`
+	Interactive  bool           `bson:"interactive,omitempty" json:"-"`
 }
 
 type BatchGroup struct {
@@ -50,7 +51,7 @@ type BatchView struct {
 	Groups []BatchGroup   `json:"groups"`
 }
 
-func (s *Store) BeginBatch(ctx context.Context, shopID, submissionID string, groups []GroupRequest, now time.Time) (Batch, error) {
+func (s *Store) beginBatch(ctx context.Context, shopID, submissionID string, groups []GroupRequest, interactive bool, now time.Time) (Batch, error) {
 	if !identifier.MatchString(shopID) || !identifier.MatchString(submissionID) || len(groups) == 0 || len(groups) > MaxGroups {
 		return Batch{}, ErrInput
 	}
@@ -70,7 +71,7 @@ func (s *Store) BeginBatch(ctx context.Context, shopID, submissionID string, gro
 	filter := bson.M{"shopid": shopID, "submission_id": submissionID}
 	proposed := Batch{
 		ID: uuid.NewString(), ShopID: shopID, SubmissionID: submissionID,
-		Groups: groups, Outcomes: []Outcome{}, CreatedAt: now.UTC(),
+		Groups: groups, Outcomes: []Outcome{}, CreatedAt: now.UTC(), Interactive: interactive,
 	}
 	var actual Batch
 	err := s.batches.FindOneAndUpdate(ctx, filter, bson.M{"$setOnInsert": proposed},

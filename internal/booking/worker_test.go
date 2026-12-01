@@ -126,7 +126,7 @@ func TestEvidenceDispatchRotatesShopsAndLeavesDraftStagesReady(t *testing.T) {
 			return "", nil
 		},
 	})
-	dispatch := stageDispatcher{worker: worker, stage: StageEvidence}
+	dispatch := stageDispatcher{worker: worker, stage: StageEvidence, lane: backgroundLane}
 	for i := 0; i < 3; i++ {
 		if ran, err := dispatch.run(ctx); !ran || err != nil {
 			t.Fatalf("dispatch %d: %t %v", i, ran, err)

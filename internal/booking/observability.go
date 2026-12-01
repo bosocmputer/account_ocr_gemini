@@ -96,7 +96,7 @@ func jobTraceContext(ctx context.Context, job Job) context.Context {
 func (i *Instrumentation) workerSpan(ctx context.Context, job Job) (context.Context, trace.Span) {
 	labels := []attribute.KeyValue{
 		attribute.String("booking.job_id", job.ID), attribute.String("booking.stage", string(job.Stage)),
-		attribute.Int64("booking.attempt", job.Attempt),
+		attribute.Int64("booking.attempt", job.Attempt), attribute.Bool("booking.interactive", job.Interactive),
 	}
 	if job.Origin != nil {
 		labels = append(labels, attribute.String("booking.batch_id", job.Origin.BatchID), attribute.String("booking.request_id", job.Origin.RequestID))
@@ -104,9 +104,10 @@ func (i *Instrumentation) workerSpan(ctx context.Context, job Job) (context.Cont
 	return i.tracer.Start(jobTraceContext(ctx, job), "booking."+string(job.Stage), trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(labels...))
 }
 
-func (i *Instrumentation) queueWait(ctx context.Context, stage Stage, wait time.Duration) {
+func (i *Instrumentation) queueWait(ctx context.Context, job Job, wait time.Duration) {
 	if i != nil {
-		i.queueTime.Record(ctx, wait.Seconds(), metric.WithAttributes(attribute.String("booking.stage", string(stage))))
+		i.queueTime.Record(ctx, wait.Seconds(), metric.WithAttributes(attribute.String("booking.stage", string(job.Stage)),
+			attribute.Bool("booking.interactive", job.Interactive)))
 	}
 }
 
@@ -114,13 +115,14 @@ func (i *Instrumentation) stageFinished(ctx context.Context, job Job, event Even
 	if i == nil {
 		return
 	}
-	labels := metric.WithAttributes(attribute.String("booking.stage", string(event.Stage)), attribute.String("booking.status", string(event.Status)))
+	labels := metric.WithAttributes(attribute.String("booking.stage", string(event.Stage)), attribute.String("booking.status", string(event.Status)),
+		attribute.Bool("booking.interactive", job.Interactive))
 	i.stageTime.Record(ctx, max(0, event.At.Sub(job.UpdatedAt)).Seconds(), labels)
 	if event.Status == StatusNeedsAction || event.Status == StatusRetryWait {
 		i.failures.Add(ctx, 1, labels)
 	}
 	if event.Stage == StageDraft && event.Status == StatusCompleted {
-		i.draftTime.Record(ctx, max(0, event.At.Sub(job.CreatedAt)).Seconds())
+		i.draftTime.Record(ctx, max(0, event.At.Sub(job.CreatedAt)).Seconds(), metric.WithAttributes(attribute.Bool("booking.interactive", job.Interactive)))
 	}
 }
 

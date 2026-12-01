@@ -44,11 +44,11 @@ func NewWorker(store *Store, processor Processor) *Worker {
 // RunOne claims and checkpoints one stage. The next stage can be claimed
 // by a different process without repeating a completed result.
 func (w *Worker) RunOne(ctx context.Context, shopID string) (bool, error) {
-	return w.runStage(ctx, shopID, "")
+	return w.runStage(ctx, shopID, "", anyLane)
 }
 
-func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage) (ran bool, runErr error) {
-	lease, err := w.store.claim(ctx, shopID, stage, w.now(), stageLease)
+func (w *Worker) runStage(ctx context.Context, shopID string, stage Stage, lane queueLane) (ran bool, runErr error) {
+	lease, err := w.store.claim(ctx, shopID, stage, lane, w.now(), stageLease)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
