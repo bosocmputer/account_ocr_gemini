@@ -112,6 +112,40 @@ func TestDraftAsksForGroupingWhenEvidenceContainsDifferentBills(t *testing.T) {
 	}
 }
 
+func TestDraftGroupsPageHeadersByIdentityRatherThanTaxIDFormatting(t *testing.T) {
+	fields := func(number, seller, buyer string) ExtractedPage {
+		return ExtractedPage{Fields: map[string]Observed{
+			"document_number": {State: ObservationFound, Text: number},
+			"seller_tax_id":   {State: ObservationFound, Text: seller},
+			"buyer_tax_id":    {State: ObservationFound, Text: buyer},
+		}}
+	}
+	first := fields("INV-001", "0105500001000", "0105500002000")
+	for _, tc := range []struct {
+		name  string
+		page  ExtractedPage
+		mixed bool
+	}{
+		{"same identity", fields("INV-๐๐๑", "๐-๑๐๕๕-๐๐๐๐๑-๐๐-๐", "0 1055 00002 00 0"), false},
+		{"different buyer", fields("INV-๐๐๑", "0-1055-00001-00-0", "0-1055-00003-00-0"), true},
+		{"different bill number", fields("INV-002", "0-1055-00001-00-0", "0105500002000"), true},
+		{"different document reference separator", fields("INV/001", "0105500001000", "0105500002000"), true},
+		{"ambiguous tax identities", fields("INV-001", "0A10550001000", "0105500002000"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, facts, err := readBillFromPages("fixture", 2, func(n int) (ExtractedPage, error) {
+				return []ExtractedPage{first, tc.page}[n], nil
+			})
+			if err != nil || facts.mixed != tc.mixed {
+				t.Fatalf("mixed=%v want %v, err=%v", facts.mixed, tc.mixed, err)
+			}
+		})
+	}
+	if !holdoutOCRMatch("seller_tax_id", first.Fields["seller_tax_id"], fields("INV-001", "0-1055-00001-00-0", "").Fields["seller_tax_id"]) {
+		t.Fatal("a correctly read tax ID should be scored as a match across formatting")
+	}
+}
+
 func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
 	advice := &shopbrain.BookingAdvice{
 		Source: shopbrain.BookingNoHistory, Direction: "purchase",

@@ -331,7 +331,9 @@ func holdoutOCRMatch(name string, want, got Observed) bool {
 		a, aOK := parseObservedAmount(name, want.Text)
 		b, bOK := parseObservedAmount(name, got.Text)
 		return aOK && bOK && a == b
-	case "document_number", "seller_tax_id", "buyer_tax_id", "original_invoice_number", "payment_reference", "payment_invoice_number":
+	case "seller_tax_id", "buyer_tax_id":
+		return samePrintedTaxID(want.Text, got.Text)
+	case "document_number", "original_invoice_number", "payment_reference", "payment_invoice_number":
 		return documentNumberKey(want.Text) == documentNumberKey(got.Text)
 	default:
 		return strings.Join(strings.Fields(want.Text), " ") == strings.Join(strings.Fields(got.Text), " ")

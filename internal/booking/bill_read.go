@@ -58,12 +58,18 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 				continue
 			}
 			value := strings.TrimSpace(field.Text)
-			if old := values[name]; old == "" {
+			old := values[name]
+			if old == "" {
 				values[name] = value
-			} else if !strings.EqualFold(old, value) && (name == "document_number" || name == "seller_tax_id" || name == "buyer_tax_id") {
-				facts.mixed = true
-			} else if name == "document_date" && !samePrintedBillDate(old, value) {
-				facts.mixed = true
+				continue
+			}
+			switch name {
+			case "document_number":
+				facts.mixed = facts.mixed || documentNumberKey(old) != documentNumberKey(value)
+			case "seller_tax_id", "buyer_tax_id":
+				facts.mixed = facts.mixed || !samePrintedTaxID(old, value)
+			case "document_date":
+				facts.mixed = facts.mixed || !samePrintedBillDate(old, value)
 			}
 		}
 		for _, name := range []string{"total", "vat", "withholding", "subtotal", "withholding_base",
@@ -113,6 +119,18 @@ func thaiDigits(value string) string {
 		}
 		return c
 	}, value)
+}
+
+var printedTaxDigits = regexp.MustCompile(`^[0-9]{13}$`)
+var printedTaxSeparators = strings.NewReplacer("-", "", " ", "")
+
+func samePrintedTaxID(left, right string) bool {
+	if strings.EqualFold(strings.TrimSpace(left), strings.TrimSpace(right)) {
+		return true
+	}
+	a := printedTaxSeparators.Replace(thaiDigits(left))
+	b := printedTaxSeparators.Replace(thaiDigits(right))
+	return a == b && printedTaxDigits.MatchString(a) && a != "0000000000000"
 }
 
 func limitFact(value string, maxChars int) string {
