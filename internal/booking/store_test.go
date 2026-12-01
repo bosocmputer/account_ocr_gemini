@@ -17,7 +17,7 @@ import (
 
 const fixtureVersion = "7850bb3764ace641d2dffc43bbc82eb6641229575389895b3df60f5098ce7ea5"
 
-func testStore(t *testing.T) (*Store, context.Context) {
+func bookingTestMongoURI(t *testing.T) string {
 	t.Helper()
 	uri := os.Getenv("BOOKING_TEST_MONGO_URI")
 	if uri == "" {
@@ -28,7 +28,12 @@ func testStore(t *testing.T) (*Store, context.Context) {
 		!net.ParseIP(parsed.Hostname()).IsLoopback() || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" {
 		t.Fatal("use a disposable MongoDB on a loopback IP")
 	}
+	return uri
+}
 
+func testStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	uri := bookingTestMongoURI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))

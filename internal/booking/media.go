@@ -1,14 +1,13 @@
 package booking
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -91,13 +90,18 @@ func openMediaPages(ctx context.Context, source Media) (mediaPages, error) {
 			close: func() {},
 		}, nil
 	}
-	dir, err := os.MkdirTemp("", "booking-pdf-")
+	original, err := os.CreateTemp("", "booking-pdf-")
 	if err != nil {
 		return mediaPages{}, &ProcessingError{Code: "pdf_reader_unavailable", Retryable: true}
 	}
-	closePages := func() { _ = os.RemoveAll(dir) }
-	original := filepath.Join(dir, "original.pdf")
-	if err := os.WriteFile(original, source.Data, 0600); err != nil {
+	closePages := func() { _ = original.Close() }
+	// Poppler needs a seekable PDF. Remove the directory entry before writing
+	// so the kernel releases the file even if the worker dies without cleanup.
+	if err := os.Remove(original.Name()); err != nil {
+		closePages()
+		return mediaPages{}, &ProcessingError{Code: "pdf_reader_unavailable", Retryable: true}
+	}
+	if _, err := original.WriteAt(source.Data, 0); err != nil {
 		closePages()
 		return mediaPages{}, &ProcessingError{Code: "pdf_reader_unavailable", Retryable: true}
 	}
@@ -110,16 +114,44 @@ func openMediaPages(ctx context.Context, source Media) (mediaPages, error) {
 		count: count,
 		close: closePages,
 		read: func(ctx context.Context, page int) (Media, error) {
-			number := strconv.Itoa(page)
-			pattern := filepath.Join(dir, "page-%d.pdf")
-			out := filepath.Join(dir, fmt.Sprintf("page-%d.pdf", page))
-			if _, err := pdfCommand(ctx, "pdfseparate", "-f", number, "-l", number, original, pattern); err != nil {
-				return Media{}, err
-			}
-			defer os.Remove(out)
-			return readPDFFile(out)
+			return separatePDFPage(ctx, original, page)
 		},
 	}, nil
+}
+
+func separatePDFPage(ctx context.Context, original *os.File, page int) (Media, error) {
+	if _, err := original.Seek(0, io.SeekStart); err != nil {
+		return Media{}, &ProcessingError{Code: "pdf_reader_unavailable", Retryable: true}
+	}
+	number := strconv.Itoa(page)
+	cmd := newPDFCommand(ctx, "pdfseparate", "-f", number, "-l", number, "/dev/stdin", "/dev/stdout")
+	var pageOutput limitedPDFOutput
+	cmd.Stdin, cmd.Stdout = original, &pageOutput
+	err := cmd.Run()
+	if pageOutput.tooLarge {
+		return Media{}, &ProcessingError{Code: "pdf_page_too_large"}
+	}
+	if err := pdfCommandError(ctx, err); err != nil {
+		return Media{}, err
+	}
+	data := pageOutput.contents.Bytes()
+	if len(data) == 0 {
+		return Media{}, &ProcessingError{Code: "pdf_page_unreadable"}
+	}
+	return Media{Type: "application/pdf", Data: data}, nil
+}
+
+type limitedPDFOutput struct {
+	contents bytes.Buffer
+	tooLarge bool
+}
+
+func (o *limitedPDFOutput) Write(p []byte) (int, error) {
+	if len(p) > maxMediaBytes-o.contents.Len() {
+		o.tooLarge = true
+		return 0, &ProcessingError{Code: "pdf_page_too_large"}
+	}
+	return o.contents.Write(p)
 }
 
 func readPDFFile(path string) (Media, error) {
@@ -138,9 +170,11 @@ func readPDFFile(path string) (Media, error) {
 	return Media{Type: "application/pdf", Data: data}, nil
 }
 
-func pdfPageCount(ctx context.Context, filename string) (int, error) {
-	info, err := pdfCommand(ctx, "pdfinfo", filename)
-	if err != nil {
+func pdfPageCount(ctx context.Context, original *os.File) (int, error) {
+	cmd := newPDFCommand(ctx, "pdfinfo", "/dev/stdin")
+	cmd.Stdin = original
+	info, runErr := cmd.Output()
+	if err := pdfCommandError(ctx, runErr); err != nil {
 		return 0, err
 	}
 	for line := range strings.SplitSeq(string(info), "\n") {
@@ -159,17 +193,28 @@ func pdfPageCount(ctx context.Context, filename string) (int, error) {
 }
 
 func pdfCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"LANG=C", "LC_ALL=C"}
-	output, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if errors.Is(err, exec.ErrNotFound) {
-		return nil, &ProcessingError{Code: "pdf_reader_unavailable"}
-	}
-	if err != nil {
-		return nil, &ProcessingError{Code: "pdf_unreadable"}
+	output, runErr := newPDFCommand(ctx, name, args...).Output()
+	if err := pdfCommandError(ctx, runErr); err != nil {
+		return nil, err
 	}
 	return output, nil
+}
+
+func newPDFCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = []string{"LANG=C", "LC_ALL=C"}
+	return cmd
+}
+
+func pdfCommandError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return &ProcessingError{Code: "pdf_reader_unavailable"}
+	}
+	if err != nil {
+		return &ProcessingError{Code: "pdf_unreadable"}
+	}
+	return nil
 }
