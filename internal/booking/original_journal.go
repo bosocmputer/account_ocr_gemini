@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,7 +14,10 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const originalJournalRequired = "original_journal_required"
+const (
+	originalJournalRequired   = "original_journal_required"
+	reviewWithholdingEvidence = "review_withholding_evidence"
+)
 
 var (
 	ErrOriginalChanged       = errors.New("original booking journal changed")
@@ -34,11 +38,12 @@ type OriginalJournalLink struct {
 }
 
 type RelatedDocument struct {
-	NextAction string               `json:"next_action"`
-	Status     string               `json:"status"`
-	CanLink    bool                 `json:"can_link"`
-	CanExport  bool                 `json:"can_export,omitempty"`
-	Original   *OriginalJournalLink `json:"original_journal,omitempty"`
+	NextAction          string               `json:"next_action"`
+	Status              string               `json:"status"`
+	CanLink             bool                 `json:"can_link"`
+	CanExport           bool                 `json:"can_export,omitempty"`
+	CanCheckWithholding bool                 `json:"can_check_withholding,omitempty"`
+	Original            *OriginalJournalLink `json:"original_journal,omitempty"`
 }
 
 func relatedAction(documentType string) string {
@@ -50,7 +55,7 @@ func relatedAction(documentType string) string {
 		return "review_debit_adjustment"
 	case strings.Contains(name, "หนังสือรับรองการหักภาษี"), strings.Contains(name, "หนังสือรับรองหัก"), strings.Contains(name, "50 ทวิ"), strings.Contains(name, "50ทวิ"),
 		strings.Contains(name, "withholding tax certificate"):
-		return "review_withholding_evidence"
+		return reviewWithholdingEvidence
 	case strings.Contains(name, "สลิป"), strings.Contains(name, "หลักฐานการโอนเงิน"), strings.Contains(name, "หลักฐานโอนเงิน"), strings.Contains(name, "หลักฐานการชำระเงิน"),
 		strings.Contains(name, "หลักฐานชำระเงิน"), strings.Contains(name, "transfer slip"), strings.Contains(name, "payment confirmation"), strings.Contains(name, "proof of payment"):
 		return "review_payment_evidence"
@@ -69,6 +74,42 @@ type originalJournalRequest struct {
 
 func canLinkOriginal(job Job, draft Draft) bool {
 	return job.Status == StatusCompleted && draft.DocumentID != "" && draft.Reason == originalJournalRequired && draft.Save == nil
+}
+
+type linkedDocument struct {
+	job   Job
+	draft Draft
+	link  OriginalJournalLink
+}
+
+func (h Handlers) prepareLinkedDocument(c *gin.Context) (linkedDocument, bool) {
+	shopID := c.Query("shopid")
+	if !h.allowed(c, shopID) {
+		return linkedDocument{}, false
+	}
+	revision, err := strconv.ParseInt(c.Query("link_revision"), 10, 64)
+	if err != nil || revision < 1 {
+		writeError(c, ErrInput)
+		return linkedDocument{}, false
+	}
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return linkedDocument{}, false
+	}
+	documentID := c.Param("document_id")
+	draft, err := h.Store.documentDraft(ctx, job, documentID)
+	if err != nil {
+		writeError(c, err)
+		return linkedDocument{}, false
+	}
+	link := job.OriginalJournals[documentID]
+	if !canLinkOriginal(job, draft) || link.Revision != revision {
+		writeError(c, ErrVersionConflict)
+		return linkedDocument{}, false
+	}
+	return linkedDocument{job: job, draft: draft, link: link}, true
 }
 
 func (h Handlers) linkOriginalJournal(c *gin.Context) {
@@ -157,6 +198,10 @@ func (h Handlers) currentOriginalJournal(ctx context.Context, shopID, id string)
 	if err != nil {
 		return OriginalJournalLink{}, err
 	}
+	return h.originalJournalSnapshot(ctx, shopID, id, journal)
+}
+
+func (h Handlers) originalJournalSnapshot(ctx context.Context, shopID, id string, journal LedgerJournal) (OriginalJournalLink, error) {
 	if journal.ID != id || strings.TrimSpace(journal.DocNo) == "" {
 		return OriginalJournalLink{}, ErrNotFound
 	}
@@ -197,8 +242,11 @@ func (link OriginalJournalLink) sameJournal(current OriginalJournalLink) bool {
 }
 
 func (h Handlers) relatedDocumentView(draft Draft, canLink bool, status string, original *OriginalJournalLink) *RelatedDocument {
-	return &RelatedDocument{NextAction: relatedAction(draft.DocumentType), CanLink: canLink, Status: status, Original: original,
-		CanExport: canLink && status == "linked" && h.AttachmentReader != nil}
+	action := relatedAction(draft.DocumentType)
+	linked := canLink && status == "linked"
+	return &RelatedDocument{NextAction: action, CanLink: canLink, Status: status, Original: original,
+		CanExport:           linked && h.AttachmentReader != nil,
+		CanCheckWithholding: linked && action == reviewWithholdingEvidence && h.OriginalWithholding != nil}
 }
 
 func (h Handlers) presentRelatedDocument(ctx context.Context, job Job, draft *Draft) {

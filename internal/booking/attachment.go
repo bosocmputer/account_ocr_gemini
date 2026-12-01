@@ -27,42 +27,21 @@ type attachmentSelection struct {
 }
 
 func (h Handlers) prepareAttachment(c *gin.Context) (attachmentSelection, bool) {
-	shopID := c.Query("shopid")
-	if !h.allowed(c, shopID) {
-		return attachmentSelection{}, false
-	}
-	revision, err := strconv.ParseInt(c.Query("link_revision"), 10, 64)
-	if err != nil || revision < 1 {
-		writeError(c, ErrInput)
+	selected, ok := h.prepareLinkedDocument(c)
+	if !ok {
 		return attachmentSelection{}, false
 	}
 	ctx := c.Request.Context()
-	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
+	if err := h.verifyAttachmentJournal(ctx, selected.job.Source.ShopID, selected.link); err != nil {
+		writeError(c, err)
+		return attachmentSelection{}, false
+	}
+	files, err := h.Store.selectedAttachmentPages(ctx, selected.job, selected.draft.DocumentID)
 	if err != nil {
 		writeError(c, err)
 		return attachmentSelection{}, false
 	}
-	documentID := c.Param("document_id")
-	draft, err := h.Store.documentDraft(ctx, job, documentID)
-	if err != nil {
-		writeError(c, err)
-		return attachmentSelection{}, false
-	}
-	link := job.OriginalJournals[documentID]
-	if !canLinkOriginal(job, draft) || link.Revision != revision {
-		writeError(c, ErrVersionConflict)
-		return attachmentSelection{}, false
-	}
-	if err := h.verifyAttachmentJournal(ctx, shopID, link); err != nil {
-		writeError(c, err)
-		return attachmentSelection{}, false
-	}
-	files, err := h.Store.selectedAttachmentPages(ctx, job, documentID)
-	if err != nil {
-		writeError(c, err)
-		return attachmentSelection{}, false
-	}
-	return attachmentSelection{job: job, link: link, files: files}, true
+	return attachmentSelection{job: selected.job, link: selected.link, files: files}, true
 }
 
 func (h Handlers) verifyAttachmentJournal(ctx context.Context, shopID string, link OriginalJournalLink) error {

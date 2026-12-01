@@ -21,6 +21,8 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 		page := fixtureExtractedPage()
 		page.Fields["document_type"] = Observed{State: ObservationFound, Text: kind}
 		page.Fields["document_number"] = Observed{State: ObservationFound, Text: fmt.Sprintf("RELATED-%d", i+1)}
+		page.Fields["withholding"] = Observed{State: ObservationFound, Text: "๓๐.๐๐"}
+		page.Fields["withholding_base"] = Observed{State: ObservationFound, Text: "๑,๐๐๐.๐๐"}
 		ref := PageRef{FileID: "one-pdf", FileNumber: 1, PageNumber: i + 1, ReadID: fmt.Sprintf("page-%d", i+1)}
 		if err := s.putPage(ctx, "shop-a", ref.ReadID, page); err != nil {
 			t.Fatal(err)
@@ -61,7 +63,8 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for _, row := range []bson.M{
 		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV"},
-		{"shopid": "shop-a", "guidfixed": "journal-c", "docno": "PV-101", "docdate": now, "updatedat": now, "bookcode": "PV"},
+		{"shopid": "shop-a", "guidfixed": "journal-c", "docno": "PV-101", "docdate": now, "updatedat": now, "bookcode": "PV",
+			"taxes": bson.A{bson.M{"taxdocno": "RELATED-2", "details": bson.A{bson.M{"taxbase": 1000.0, "taxamount": 30.0}}}}},
 		{"shopid": "shop-a", "guidfixed": "pending-journal", "docno": "PV-102", "docdate": now, "updatedat": now, "bookcode": "PV", "documentref": "original-group"},
 		{"shopid": "shop-b", "guidfixed": "journal-b", "docno": "PV-100", "docdate": now, "updatedat": now, "bookcode": "PV"},
 	} {
@@ -84,6 +87,7 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 		Resolve: func(context.Context, string, []string) (map[string]Source, error) {
 			return map[string]Source{job.Source.GroupID: job.Source}, nil
 		}, Ledger: NewJournalReader(ledger).FindByNumber, OriginalLedger: NewJournalReader(ledger).FindByID,
+		OriginalWithholding: NewJournalReader(ledger).FindWithholdingByID,
 	}.Register(router.Group("/billscan/api/v1/booking"))
 
 	path := func(doc string) string { return "/jobs/" + job.ID + "/documents/" + doc }
@@ -131,6 +135,23 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	certificate := read(second)
 	if certificate.Status != "select_original" || certificate.NextAction != "review_withholding_evidence" || certificate.Original != nil {
 		t.Fatalf("second document inherited a link or wrong action: %+v", certificate)
+	}
+	check := path(second) + "/withholding-check?shopid=shop-a&link_revision=1"
+	if beforeLink := requestBooking(router, "GET", check, "accountant", ""); beforeLink.Code != http.StatusConflict {
+		t.Fatalf("could compare without a linked journal: %d %s", beforeLink.Code, beforeLink.Body)
+	}
+	selectJournal(second, "journal-c", "PV-101", 0, http.StatusOK)
+	checked := requestBooking(router, "GET", check, "accountant", "")
+	var result withholdingCheck
+	if err := json.Unmarshal(checked.Body.Bytes(), &result); checked.Code != http.StatusOK || err != nil || result.Status != "consistent" ||
+		result.Ledger.Number != "RELATED-2" || result.Fields["withheld"] != "match" {
+		t.Fatalf("wire comparison did not use selected document and ledger detail: %d %s %v", checked.Code, checked.Body, err)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": "journal-c"}, bson.M{"$set": bson.M{"updatedat": now.Add(time.Minute)}}); err != nil {
+		t.Fatal(err)
+	}
+	if revised := requestBooking(router, "GET", check, "accountant", ""); revised.Code != http.StatusConflict {
+		t.Fatalf("could compare against a stale link: %d %s", revised.Code, revised.Body)
 	}
 	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": "journal-a"}, bson.M{"$set": bson.M{"updatedat": now.Add(time.Minute)}}); err != nil {
 		t.Fatal(err)

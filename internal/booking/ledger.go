@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -71,6 +72,7 @@ type LedgerWHT struct {
 	SubmitMonth   int             `bson:"taxsubmitmonth" json:"taxsubmitmonth"`
 	SubmitYear    int             `bson:"taxsubmityear" json:"taxsubmityear"`
 	Details       []LedgerWHTLine `bson:"details" json:"details"`
+	LegacyAmount  *float64        `bson:"taxamount,omitempty" json:"-"`
 }
 
 type LedgerWHTLine struct {
@@ -102,16 +104,30 @@ func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) (
 	})
 }
 
+var originalJournalFields = bson.M{
+	"_id": 0, "guidfixed": 1, "docno": 1, "docdate": 1, "bookcode": 1, "documentref": 1, "createdat": 1, "updatedat": 1,
+}
+
 func (r JournalReader) FindByID(ctx context.Context, shopID, journalID string) (LedgerJournal, error) {
+	return r.findActiveByID(ctx, shopID, journalID, originalJournalFields)
+}
+
+func (r JournalReader) FindWithholdingByID(ctx context.Context, shopID, journalID string) (LedgerJournal, error) {
+	fields := maps.Clone(originalJournalFields)
+	for _, field := range []string{"taxes.taxdocno", "taxes.taxamount", "taxes.details.taxbase", "taxes.details.taxamount"} {
+		fields[field] = 1
+	}
+	return r.findActiveByID(ctx, shopID, journalID, fields)
+}
+
+func (r JournalReader) findActiveByID(ctx context.Context, shopID, journalID string, fields bson.M) (LedgerJournal, error) {
 	// A secondary can still show a journal that was just revised or deleted.
 	primary, err := r.journals.Clone(options.Collection().SetReadPreference(readpref.Primary()))
 	if err != nil {
 		return LedgerJournal{}, err
 	}
 	r.journals = primary
-	journals, err := r.find(ctx, bson.M{"shopid": shopID, "guidfixed": journalID, "deletedat": nil}, bson.M{
-		"_id": 0, "guidfixed": 1, "docno": 1, "docdate": 1, "bookcode": 1, "documentref": 1, "createdat": 1, "updatedat": 1,
-	})
+	journals, err := r.find(ctx, bson.M{"shopid": shopID, "guidfixed": journalID, "deletedat": nil}, fields)
 	if err != nil {
 		return LedgerJournal{}, err
 	}

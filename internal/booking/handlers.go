@@ -26,15 +26,16 @@ var (
 type ResolveSources func(context.Context, string, []string) (map[string]Source, error)
 
 type Handlers struct {
-	Store             *Store
-	Authorize         func(context.Context, string, string) error
-	Resolve           ResolveSources
-	ReviewActor       func(context.Context, string) (string, error)
-	ReviewAccounts    func(context.Context, string) ([]shopbrain.Account, error)
-	Ledger            func(context.Context, string, string) ([]LedgerJournal, error)
-	OriginalLedger    func(context.Context, string, string) (LedgerJournal, error)
-	AttachmentReader  *EvidenceReader
-	OnLedgerConfirmed func(shopID string)
+	Store               *Store
+	Authorize           func(context.Context, string, string) error
+	Resolve             ResolveSources
+	ReviewActor         func(context.Context, string) (string, error)
+	ReviewAccounts      func(context.Context, string) ([]shopbrain.Account, error)
+	Ledger              func(context.Context, string, string) ([]LedgerJournal, error)
+	OriginalLedger      func(context.Context, string, string) (LedgerJournal, error)
+	OriginalWithholding func(context.Context, string, string) (LedgerJournal, error)
+	AttachmentReader    *EvidenceReader
+	OnLedgerConfirmed   func(shopID string)
 }
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
@@ -59,6 +60,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 		if h.AttachmentReader != nil {
 			routes.GET("/jobs/:id/documents/:document_id/attachment-files", h.attachmentFiles)
 			routes.GET("/jobs/:id/documents/:document_id/attachment-files/:file", h.attachmentDownload)
+		}
+		if h.OriginalWithholding != nil {
+			routes.GET("/jobs/:id/documents/:document_id/withholding-check", h.withholdingCheck)
 		}
 	}
 	if h.ReviewActor != nil && h.ReviewAccounts != nil {
