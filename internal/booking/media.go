@@ -62,6 +62,10 @@ func (f *BlobFetcher) Fetch(ctx context.Context, shopID string, file BlobPage) (
 	if err != nil {
 		return Media{}, &ProcessingError{Code: "source_download_failed", Retryable: true}
 	}
+	return supportedMedia(data)
+}
+
+func supportedMedia(data []byte) (Media, error) {
 	if len(data) > maxMediaBytes {
 		return Media{}, &ProcessingError{Code: "file_too_large"}
 	}

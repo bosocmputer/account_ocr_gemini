@@ -35,12 +35,18 @@ func main() {
 	minCons := flag.Float64("min-consistency", def.MinConsistency, "only predict from a key whose leading shape has at least this share (L1–L3)")
 	minConsFmt := flag.Float64("min-consistency-format", def.MinConsistencyFormat, "same bar for L4 (docformat + book)")
 	holdout := flag.String("holdout-cutoff", "", "report aggregate booking evaluation candidates at a Bangkok date (YYYY-MM-DD); writes no files")
+	evaluate := flag.String("evaluate-holdout", "", "measure the booking flow against a reviewed JSON manifest")
+	pageLimit := flag.Int("holdout-pages", 0, "maximum Gemini OCR page calls for -evaluate-holdout")
+	proposalLimit := flag.Int("holdout-proposals", 0, "maximum Gemini fallback calls for -evaluate-holdout")
 	serve := flag.String("serve", "", "instead of writing files, serve only the shop-brain HTTP routes on this address (e.g. :18299) for testing; needs MAIN_API_URL")
 	flag.Parse()
 
-	if *serve == "" && *shops == "" {
+	if *serve == "" && *shops == "" && *evaluate == "" {
 		flag.Usage()
 		os.Exit(2)
+	}
+	if *evaluate != "" && (*serve != "" || *shops != "" || *holdout != "" || *pageLimit <= 0 || *proposalLimit < 0) {
+		log.Fatal("-evaluate-holdout requires -holdout-pages and uses the shop IDs and cutoff dates in the manifest")
 	}
 	var cutoff time.Time
 	if *holdout != "" {
@@ -57,12 +63,19 @@ func main() {
 		log.Fatal("set MONGO_URI and MONGO_DB_NAME in the environment")
 	}
 	if err := storage.InitMongoDB(); err != nil {
-		if !cutoff.IsZero() {
+		if !cutoff.IsZero() || *evaluate != "" {
 			log.Fatalf("holdout database connection failed (%T)", err)
 		}
 		log.Fatal(err)
 	}
 	defer storage.CloseMongoDB()
+
+	if *evaluate != "" {
+		if err := runBookingEvaluation(*evaluate, *pageLimit, *proposalLimit); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if *serve != "" {
 		serveBrain(*serve)

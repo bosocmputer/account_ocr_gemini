@@ -1,0 +1,327 @@
+package booking
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"strings"
+
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
+)
+
+type HoldoutCase struct {
+	ShopID, GroupID string
+	Files           [][]byte
+	LoadFiles       func(context.Context) ([][]byte, error)
+	Label           HoldoutLabel
+}
+
+// HoldoutLabel contains independently reviewed facts. Empty fields are omitted
+// from the denominator. An explicit amount of zero still counts as a label.
+type HoldoutLabel struct {
+	Pages              []map[string]Observed   `json:"pages,omitempty"`
+	Lines              []shopbrain.BookingLine `json:"lines,omitempty"`
+	VAT                *HoldoutTaxLabel        `json:"vat,omitempty"`
+	WHT                *HoldoutTaxLabel        `json:"withholding,omitempty"`
+	State              string                  `json:"state,omitempty"`
+	ReviewMilliseconds *int64                  `json:"review_milliseconds,omitempty"`
+}
+
+type HoldoutTaxLabel struct {
+	Base   *int64 `json:"base_satang,omitempty"`
+	Amount *int64 `json:"amount_satang"`
+}
+
+type HoldoutScore struct {
+	Matches int `json:"matches"`
+	Labels  int `json:"labels"`
+}
+
+func (s *HoldoutScore) add(match bool) {
+	s.Labels++
+	if match {
+		s.Matches++
+	}
+}
+
+type HoldoutReviewTimes struct {
+	Count             int   `json:"count"`
+	TotalMilliseconds int64 `json:"total_milliseconds"`
+}
+
+type HoldoutShopReport struct {
+	Cases       int                     `json:"cases"`
+	OCR         map[string]HoldoutScore `json:"ocr_by_field"`
+	Accounts    HoldoutScore            `json:"account_and_side"`
+	LineAmounts HoldoutScore            `json:"line_amounts"`
+	VAT         HoldoutScore            `json:"vat"`
+	WHT         HoldoutScore            `json:"withholding"`
+	Expected    HoldoutScore            `json:"expected_draft_state"`
+	States      map[string]int          `json:"draft_states"`
+	Sources     map[string]int          `json:"advice_sources"`
+	Failures    map[string]int          `json:"failures"`
+	ReviewTimes HoldoutReviewTimes      `json:"review_times"`
+}
+
+type HoldoutReport struct {
+	Shops            map[string]*HoldoutShopReport `json:"shops"`
+	OCRRequests      int                           `json:"ocr_requests"`
+	OCRInputTokens   int64                         `json:"ocr_input_tokens"`
+	OCROutputTokens  int64                         `json:"ocr_output_tokens"`
+	OCRTotalTokens   int64                         `json:"ocr_total_tokens"`
+	ProposalRequests int                           `json:"proposal_requests"`
+}
+
+type HoldoutLimits struct {
+	Pages, Proposals int
+}
+
+type HoldoutEvaluator struct {
+	Extract func(context.Context, Media) (ExtractedPage, error)
+	Drafts  DraftService
+}
+
+var errHoldoutProposalLimit = errors.New("holdout proposal budget exhausted")
+
+// Run uses the production media parser and draft decision without a workflow
+// store. Only inputs from Extract enter the draft; labels are used for scoring.
+func (e HoldoutEvaluator) Run(ctx context.Context, cases []HoldoutCase, limits HoldoutLimits) (HoldoutReport, error) {
+	report := HoldoutReport{Shops: map[string]*HoldoutShopReport{}}
+	if e.Extract == nil || e.Drafts.Advise == nil || limits.Pages <= 0 || limits.Proposals < 0 {
+		return report, ErrInput
+	}
+	fallback := e.Drafts.Fallback
+	if fallback != nil {
+		e.Drafts.Fallback = func(ctx context.Context, bill shopbrain.BookingBill, advice shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+			if report.ProposalRequests >= limits.Proposals {
+				return nil, errHoldoutProposalLimit
+			}
+			report.ProposalRequests++
+			return fallback(ctx, bill, advice)
+		}
+	}
+	usedFiles := make(map[string]map[string]bool)
+	usedGroups := make(map[[2]string]bool)
+	for _, item := range cases {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		shop := report.Shops[item.ShopID]
+		if shop == nil {
+			shop = &HoldoutShopReport{OCR: map[string]HoldoutScore{}, States: map[string]int{}, Sources: map[string]int{}, Failures: map[string]int{}}
+			report.Shops[item.ShopID] = shop
+		}
+		shop.Cases++
+		group := [2]string{item.ShopID, item.GroupID}
+		if usedGroups[group] {
+			shop.Failures["duplicate_source"]++
+			continue
+		}
+		usedGroups[group] = true
+		if usedFiles[item.ShopID] == nil {
+			usedFiles[item.ShopID] = make(map[string]bool)
+		}
+		code := e.evaluate(ctx, item, &report, shop, usedFiles[item.ShopID], limits.Pages-report.OCRRequests)
+		if code != "" {
+			shop.Failures[code]++
+		}
+	}
+	return report, ctx.Err()
+}
+
+func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report *HoldoutReport, shop *HoldoutShopReport, usedFiles map[string]bool, remaining int) string {
+	if item.ShopID == "" || item.GroupID == "" || (len(item.Files) == 0 && item.LoadFiles == nil) {
+		return "invalid_case"
+	}
+	if remaining == 0 {
+		return "page_budget"
+	}
+	if item.LoadFiles != nil {
+		files, err := item.LoadFiles(ctx)
+		if err != nil || len(files) == 0 {
+			return "source_unavailable"
+		}
+		item.Files = files
+	}
+	if len(item.Files) > remaining {
+		return "page_budget"
+	}
+	files := make([]mediaPages, 0, len(item.Files))
+	defer func() {
+		for _, file := range files {
+			file.close()
+		}
+	}()
+	digests := make(map[string]bool, len(item.Files))
+	count := 0
+	for _, data := range item.Files {
+		media, err := supportedMedia(data)
+		if err != nil {
+			return "media_failed"
+		}
+		key := fileDigest(media.Data)
+		if usedFiles[key] || digests[key] {
+			return "duplicate_source"
+		}
+		digests[key] = true
+		file, err := openMediaPages(ctx, media)
+		if err != nil {
+			return "media_failed"
+		}
+		files = append(files, file)
+		if file.count > remaining-count {
+			return "page_budget"
+		}
+		count += file.count
+	}
+	if !validHoldoutLabel(item.Label, count) {
+		return "review_labels"
+	}
+	maps.Copy(usedFiles, digests)
+	pages := make([]ExtractedPage, 0, count)
+	draft := Draft{Source: Source{ShopID: item.ShopID, GroupID: item.GroupID}}
+	defer func() {
+		shop.scoreOCR(item.Label.Pages, pages)
+		shop.scoreDraft(item.Label, draft)
+	}()
+	for _, file := range files {
+		for n := 1; n <= file.count; n++ {
+			input, err := file.read(ctx, n)
+			if err != nil {
+				return "media_failed"
+			}
+			report.OCRRequests++
+			read, err := e.Extract(ctx, input)
+			if err != nil || !read.valid() {
+				return "ocr_failed"
+			}
+			report.OCRInputTokens += int64(read.InputTokens)
+			report.OCROutputTokens += int64(read.OutputTokens)
+			report.OCRTotalTokens += int64(read.TotalTokens)
+			pages = append(pages, read)
+		}
+	}
+	bill, facts, err := readBillFromPages(item.GroupID, len(pages), func(index int) (ExtractedPage, error) {
+		return pages[index], nil
+	})
+	if err != nil {
+		return "aggregation_failed"
+	}
+	if err := e.Drafts.draftFromBill(ctx, &draft, bill, facts); err != nil {
+		if errors.Is(err, errHoldoutProposalLimit) {
+			return "proposal_budget"
+		}
+		return "draft_failed"
+	}
+	return ""
+}
+
+func validHoldoutLabel(label HoldoutLabel, pageCount int) bool {
+	if len(label.Pages) > 0 && len(label.Pages) != pageCount {
+		return false
+	}
+	switch label.State {
+	case "", DraftReady, DraftInformation, DraftManual, DraftGrouping:
+	default:
+		return false
+	}
+	if (label.VAT != nil && label.VAT.Amount == nil) || (label.WHT != nil && label.WHT.Amount == nil) {
+		return false
+	}
+	for _, fields := range label.Pages {
+		for name, fact := range fields {
+			if !validEvidenceField(name, fact) {
+				return false
+			}
+		}
+	}
+	_, linesOK := holdoutLineTotals(label.Lines)
+	return linesOK && (label.ReviewMilliseconds == nil || *label.ReviewMilliseconds >= 0)
+}
+
+func (s *HoldoutShopReport) scoreOCR(labels []map[string]Observed, pages []ExtractedPage) {
+	for n, fields := range labels {
+		for name, want := range fields {
+			var got Observed
+			if n < len(pages) {
+				got = pages[n].Fields[name]
+			}
+			score := s.OCR[name]
+			score.add(holdoutOCRMatch(name, want, got))
+			s.OCR[name] = score
+		}
+	}
+}
+
+func holdoutOCRMatch(name string, want, got Observed) bool {
+	if got.State != want.State {
+		return false
+	}
+	if want.State != ObservationFound {
+		return true
+	}
+	switch name {
+	case "document_date":
+		return billDate(want.Text) != "" && billDate(want.Text) == billDate(got.Text)
+	case "subtotal", "vat", "withholding", "withholding_base", "total", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total", "paid_amount":
+		a, aOK := parseSatang(strings.ReplaceAll(want.Text, "−", "-"))
+		b, bOK := parseSatang(strings.ReplaceAll(got.Text, "−", "-"))
+		return aOK && bOK && a == b
+	case "document_number", "seller_tax_id", "buyer_tax_id", "original_invoice_number", "payment_reference", "payment_invoice_number":
+		return documentNumberKey(want.Text) == documentNumberKey(got.Text)
+	default:
+		return strings.Join(strings.Fields(want.Text), " ") == strings.Join(strings.Fields(got.Text), " ")
+	}
+}
+
+func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft Draft) {
+	if draft.State != "" {
+		s.States[draft.State]++
+	}
+	if draft.Advice.Source != "" {
+		s.Sources[draft.Advice.Source]++
+	}
+	if len(label.Lines) > 0 {
+		want, _ := holdoutLineTotals(label.Lines)
+		got, valid := holdoutLineTotals(draft.Advice.Lines)
+		accounts := valid && len(want) == len(got)
+		for key := range want {
+			if _, ok := got[key]; !ok {
+				accounts = false
+			}
+		}
+		s.Accounts.add(accounts)
+		s.LineAmounts.add(valid && maps.Equal(want, got))
+	}
+	if label.VAT != nil {
+		s.VAT.add(holdoutTaxMatch(*label.VAT, draft.VAT))
+	}
+	if label.WHT != nil {
+		s.WHT.add(holdoutTaxMatch(*label.WHT, draft.WHT))
+	}
+	if label.State != "" {
+		s.Expected.add(label.State == draft.State)
+	}
+	if label.ReviewMilliseconds != nil && draft.State != "" {
+		s.ReviewTimes.Count++
+		s.ReviewTimes.TotalMilliseconds += *label.ReviewMilliseconds
+	}
+}
+
+func holdoutLineTotals(lines []shopbrain.BookingLine) (map[[2]string]int64, bool) {
+	totals := make(map[[2]string]int64, len(lines))
+	for _, line := range lines {
+		key := [2]string{line.Code, line.Side}
+		if line.Code == "" || (line.Side != "D" && line.Side != "C") || line.AmountSatang <= 0 || line.AmountSatang > maxExactSatang-totals[key] {
+			return nil, false
+		}
+		totals[key] += line.AmountSatang
+	}
+	return totals, true
+}
+
+func holdoutTaxMatch(label HoldoutTaxLabel, tax TaxReview) bool {
+	return (tax.State == DraftReady || tax.State == TaxNotApplicable) &&
+		tax.AmountSatang != nil && *tax.AmountSatang == *label.Amount &&
+		(label.Base == nil || (tax.BaseSatang != nil && *tax.BaseSatang == *label.Base))
+}

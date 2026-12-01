@@ -110,27 +110,29 @@ func (p ExtractedPage) valid() bool {
 		}
 	}
 	for name, field := range p.Fields {
-		if !slices.Contains(evidenceFieldNames, name) && !slices.Contains(optionalEvidenceFieldNames, name) {
-			return false
-		}
-		limit := 512
-		if name == "items" {
-			limit = 8 << 10
-		}
-		switch field.State {
-		case ObservationFound:
-			if strings.TrimSpace(field.Text) == "" || len(field.Text) > limit {
-				return false
-			}
-		case ObservationMissing, ObservationUnclear:
-			if field.Text != "" {
-				return false
-			}
-		default:
+		if !validEvidenceField(name, field) {
 			return false
 		}
 	}
 	return true
+}
+
+func validEvidenceField(name string, field Observed) bool {
+	if !slices.Contains(evidenceFieldNames, name) && !slices.Contains(optionalEvidenceFieldNames, name) {
+		return false
+	}
+	limit := 512
+	if name == "items" {
+		limit = 8 << 10
+	}
+	switch field.State {
+	case ObservationFound:
+		return strings.TrimSpace(field.Text) != "" && len(field.Text) <= limit
+	case ObservationMissing, ObservationUnclear:
+		return field.Text == ""
+	default:
+		return false
+	}
 }
 
 func (r EvidenceReader) Read(ctx context.Context, source Source) (string, error) {

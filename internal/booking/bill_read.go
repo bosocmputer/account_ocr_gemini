@@ -19,18 +19,28 @@ type billRead struct {
 }
 
 func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
+	return readBillFromPages(evidence.Source.GroupID, len(evidence.Pages), func(index int) (ExtractedPage, error) {
+		ref := evidence.Pages[index]
+		if ref.ReadID == "" {
+			return ExtractedPage{}, nil
+		}
+		return s.GetPage(ctx, evidence.Source.ShopID, ref.ReadID)
+	})
+}
+
+func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedPage, error)) (shopbrain.BookingBill, billRead, error) {
 	values := map[string]string{}
 	amounts := map[string]*int64{}
 	parts := []string{}
-	facts := billRead{unreadable: len(evidence.Pages) == 0}
-	for _, ref := range evidence.Pages {
-		if ref.ReadID == "" {
-			facts.unreadable = true
-			continue
-		}
-		page, err := s.GetPage(ctx, evidence.Source.ShopID, ref.ReadID)
+	facts := billRead{unreadable: pageCount == 0}
+	for index := 0; index < pageCount; index++ {
+		page, err := read(index)
 		if err != nil {
 			return shopbrain.BookingBill{}, billRead{}, err
+		}
+		if page.Fields == nil {
+			facts.unreadable = true
+			continue
 		}
 		facts.adjustment.observe(page.Fields)
 		facts.payment.observe(page.Fields)
@@ -69,7 +79,7 @@ func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.Book
 		}
 	}
 	bill := shopbrain.BookingBill{
-		GroupID: evidence.Source.GroupID, Date: billDate(values["document_date"]), DocumentType: values["document_type"],
+		GroupID: groupID, Date: billDate(values["document_date"]), DocumentType: values["document_type"],
 		Number: values["document_number"], Description: strings.Join(parts, "\n"), Payment: values["payment"],
 		SellerName: values["seller_name"], SellerTaxID: thaiDigits(values["seller_tax_id"]),
 		BuyerName: values["buyer_name"], BuyerTaxID: thaiDigits(values["buyer_tax_id"]),

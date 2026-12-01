@@ -167,6 +167,19 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 	if err != nil {
 		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
+	if grouped || !facts.mixed {
+		draft.DocumentID = documentID
+	}
+	if err := s.draftFromBill(ctx, &draft, bill, facts); err != nil {
+		return err
+	}
+	if err := insertMissing(ctx, s.Store.draftsCollection(), draft.ID, draft); err != nil {
+		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+	}
+	return nil
+}
+
+func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
 	draft.Number, draft.DocumentType, draft.Currency, draft.TotalSatang = bill.Number, bill.DocumentType, bill.Currency, bill.TotalSatang
 	draft.VAT = taxReview(bill.VATSatang, bill.SubtotalSatang)
 	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase)
@@ -176,16 +189,7 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 	if relatedAction(bill.DocumentType) == reviewPaymentEvidence {
 		draft.Payment = &facts.payment
 	}
-	if grouped || !facts.mixed {
-		draft.DocumentID = documentID
-	}
-	if err := s.decide(ctx, &draft, bill, facts); err != nil {
-		return err
-	}
-	if err := insertMissing(ctx, s.Store.draftsCollection(), draft.ID, draft); err != nil {
-		return &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
-	}
-	return nil
+	return s.decide(ctx, draft, bill, facts)
 }
 
 func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
