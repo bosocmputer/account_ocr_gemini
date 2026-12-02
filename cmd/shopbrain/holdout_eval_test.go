@@ -58,7 +58,7 @@ func TestHoldoutReplayMatchesLiveScoringIncludingFailedOCR(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture := holdoutCapture{Version: holdoutCaptureVersion, Scope: scope, Outcomes: outcomes,
-		Result: holdoutResult{Model: "fixture", Basis: holdoutBasis, PageCap: 1, Metrics: report}}
+		Result: holdoutResult{Model: "fixture", Basis: legacyHoldoutBasis, PageCap: 1, Metrics: report}}
 	replayed, err := capture.score(approved)
 	if err != nil || !reflect.DeepEqual(replayed.Metrics, report) || report.Shops[shop.ID].Expected.Labels != 1 {
 		t.Fatalf("replay did not preserve live failures and denominators: %+v (%v)", replayed.Metrics, err)

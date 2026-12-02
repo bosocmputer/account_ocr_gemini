@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func TestBookingHoldoutFreezesHistoryAtSaveTimeAndExcludesSharedFiles(t *testing.T) {
@@ -59,5 +61,41 @@ func TestBookingHoldoutFreezesHistoryAtSaveTimeAndExcludesSharedFiles(t *testing
 	if s.HistoryRows != 2 || s.ReadyGroups != 1 || s.HistoryDuplicates != 3 || s.LateEdits != 1 || s.MissingSavedAt != 1 ||
 		s.AmbiguousGroups != 2 || s.DuplicateGroups != 2 || s.UnavailableSources != 1 || s.FileTypes["pdf"] != 1 {
 		t.Fatalf("accounting of excluded and eligible documents is incorrect: %+v", s)
+	}
+}
+
+func TestBookingHoldoutExcludesReuploadedTaxInvoiceWithDifferentFileIDs(t *testing.T) {
+	date := time.Date(2026, 11, 1, 3, 0, 0, 0, time.UTC)
+	cutoff := date.AddDate(0, 0, 10)
+	raw := func(value any) bson.RawValue {
+		t.Helper()
+		kind, data, err := bson.MarshalValue(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bson.RawValue{Type: kind, Value: data}
+	}
+	journal := func(id, invoice, taxID string, created time.Time) Journal {
+		return Journal{GuidFixed: id, DocumentRef: id, CreatedAt: created, DebtAccountType: 1,
+			Creditor: &rawParty{Code: taxID, TaxID: taxID},
+			Vats:     []rawVat{{VatDocNo: raw(invoice), VatDate: raw(date), CustTaxID: taxID}},
+		}
+	}
+	groups := map[string]ImageGroup{}
+	rows := []Journal{
+		journal("reuploaded-early", "inv-๑๑", "0105500000001", date),
+		journal("other-supplier", "INV-11", "0105500000002", date),
+		journal("reuploaded-late", "INV-11", "0105500000001", cutoff),
+		journal("duplicate-late-a", "INV-22", "0105500000001", cutoff),
+		journal("duplicate-late-b", "INV-22", "0105500000001", cutoff),
+	}
+	for _, row := range rows {
+		groups[row.DocumentRef] = ImageGroup{ImageReferences: []rawImageRef{{DocumentImageGUID: row.GuidFixed, ImageURI: "https://store.invalid/" + row.GuidFixed + ".pdf"}}}
+	}
+	result := SelectBookingHoldout(rows, groups, cutoff)
+	if len(result.History) != 1 || result.History[0].GuidFixed != "other-supplier" ||
+		len(result.Documents) != 1 || result.Documents[0].GuidFixed != "reuploaded-late" ||
+		result.Summary.HistoryInvoiceDuplicates != 1 || result.Summary.DuplicateInvoiceGroups != 2 {
+		t.Fatalf("unexpected invoice overlap: history=%d cases=%d summary=%+v", len(result.History), len(result.Documents), result.Summary)
 	}
 }

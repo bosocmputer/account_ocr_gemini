@@ -20,7 +20,7 @@ var journalProj = proj(
 	"creditor.code", "creditor.taxid", "creditor.branchnumber", "creditor.names.code", "creditor.names.name", "creditor.names.isdelete",
 	"debtor.code", "debtor.taxid", "debtor.branchnumber", "debtor.names.code", "debtor.names.name", "debtor.names.isdelete",
 	"journaldetail.accountcode", "journaldetail.accountname", "journaldetail.debitamount", "journaldetail.creditamount",
-	"vats.vatmode", "vats.vattype", "vats.vatrate", "vats.vatbase", "vats.vatamount", "vats.exceptvat", "vats.custtaxid", "vats.custname", "vats.ischecked",
+	"vats.vatmode", "vats.vattype", "vats.vatrate", "vats.vatbase", "vats.vatamount", "vats.exceptvat", "vats.custtaxid", "vats.custname", "vats.ischecked", "vats.vatdocno", "vats.vatdate",
 	"taxes.taxtype", "taxes.conditiontaxtype", "taxes.custtype", "taxes.custtaxid", "taxes.taxamount", "taxes.ischecked",
 	"taxes.details.taxbase", "taxes.details.taxrate", "taxes.details.taxamount", "taxes.details.description",
 	"createdat", "updatedat",

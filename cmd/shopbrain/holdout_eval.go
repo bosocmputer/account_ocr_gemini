@@ -91,7 +91,10 @@ func openEvaluationScope(path string, reviewed bool) (evaluationManifest, error)
 	return readEvaluationScope(input, reviewed)
 }
 
-const holdoutBasis = "frozen_journal_history_current_chart_no_custom_rules"
+const (
+	legacyHoldoutBasis = "frozen_journal_history_current_chart_no_custom_rules"
+	holdoutBasis       = "frozen_journal_history_invoice_dedup_current_chart_no_custom_rules"
+)
 
 type holdoutResult struct {
 	Model    string                `json:"model"`

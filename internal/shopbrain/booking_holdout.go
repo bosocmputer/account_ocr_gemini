@@ -15,21 +15,25 @@ type BookingHoldout struct {
 }
 
 type BookingHoldoutSummary struct {
-	JournalRows        int            `json:"journal_rows"`
-	HistoryRows        int            `json:"history_rows"`
-	ReadyGroups        int            `json:"candidate_groups"`
-	MissingSavedAt     int            `json:"missing_saved_at"`
-	LateEdits          int            `json:"pre_cutoff_rows_edited_later"`
-	HistoryDuplicates  int            `json:"history_rows_sharing_heldout_source"`
-	AmbiguousGroups    int            `json:"groups_with_multiple_journals"`
-	DuplicateGroups    int            `json:"heldout_groups_sharing_files"`
-	UnavailableSources int            `json:"late_rows_without_document_source"`
-	LaterStatements    int            `json:"late_statement_rows"`
-	MultipleFiles      int            `json:"candidate_groups_with_multiple_files"`
-	WithVAT            int            `json:"candidates_with_posted_vat_rows"`
-	WithWithholding    int            `json:"candidates_with_posted_withholding_rows"`
-	Directions         map[string]int `json:"posted_party_directions"`
-	FileTypes          map[string]int `json:"file_types_by_group"`
+	JournalRows                int            `json:"journal_rows"`
+	HistoryRows                int            `json:"history_rows"`
+	ReadyGroups                int            `json:"candidate_groups"`
+	MissingSavedAt             int            `json:"missing_saved_at"`
+	LateEdits                  int            `json:"pre_cutoff_rows_edited_later"`
+	HistoryDuplicates          int            `json:"history_rows_sharing_heldout_source"`
+	HistoryInvoiceDuplicates   int            `json:"history_rows_sharing_heldout_invoice"`
+	HistoryInvoiceIdentified   int            `json:"history_rows_with_invoice_identity"`
+	AmbiguousGroups            int            `json:"groups_with_multiple_journals"`
+	DuplicateGroups            int            `json:"heldout_groups_sharing_files"`
+	DuplicateInvoiceGroups     int            `json:"heldout_groups_sharing_invoice"`
+	CandidateInvoiceIdentified int            `json:"candidate_groups_with_invoice_identity"`
+	UnavailableSources         int            `json:"late_rows_without_document_source"`
+	LaterStatements            int            `json:"late_statement_rows"`
+	MultipleFiles              int            `json:"candidate_groups_with_multiple_files"`
+	WithVAT                    int            `json:"candidates_with_posted_vat_rows"`
+	WithWithholding            int            `json:"candidates_with_posted_withholding_rows"`
+	Directions                 map[string]int `json:"posted_party_directions"`
+	FileTypes                  map[string]int `json:"file_types_by_group"`
 }
 
 type HoldoutDocumentTraits struct {
@@ -78,11 +82,18 @@ func SelectBookingHoldout(journals []Journal, groups map[string]ImageGroup, cuto
 
 	heldoutRefs := make(map[string]int)
 	groupRefs := make(map[string]map[string]struct{}, len(lateGroups))
-	for groupID := range lateGroups {
+	heldoutInvoices := make(map[holdoutInvoiceKey]int)
+	groupInvoices := make(map[string]map[holdoutInvoiceKey]struct{}, len(lateGroups))
+	for groupID, journal := range lateGroups {
 		refs := holdoutFileKeys(groups[groupID])
 		groupRefs[groupID] = refs
 		for ref := range refs {
 			heldoutRefs[ref]++
+		}
+		invoices := holdoutInvoiceKeys(journal)
+		groupInvoices[groupID] = invoices
+		for invoice := range invoices {
+			heldoutInvoices[invoice]++
 		}
 	}
 	for _, journal := range journals {
@@ -95,9 +106,17 @@ func SelectBookingHoldout(journals []Journal, groups map[string]ImageGroup, cuto
 		}
 		_, sharesGroup := lateGroups[journal.DocumentRef]
 		if sharesGroup || (journal.GuidFixed != "" && lateIDs[journal.GuidFixed]) ||
-			hasHoldoutFile(holdoutFileKeys(groups[journal.DocumentRef]), heldoutRefs, 1) {
+			hasHoldoutOverlap(holdoutFileKeys(groups[journal.DocumentRef]), heldoutRefs, 1) {
 			result.Summary.HistoryDuplicates++
 			continue
+		}
+		invoices := holdoutInvoiceKeys(journal)
+		if hasHoldoutOverlap(invoices, heldoutInvoices, 1) {
+			result.Summary.HistoryInvoiceDuplicates++
+			continue
+		}
+		if len(invoices) > 0 {
+			result.Summary.HistoryInvoiceIdentified++
 		}
 		result.History = append(result.History, journal)
 	}
@@ -109,10 +128,15 @@ func SelectBookingHoldout(journals []Journal, groups map[string]ImageGroup, cuto
 			result.Summary.UnavailableSources++
 		case links[groupID] > 1:
 			result.Summary.AmbiguousGroups++
-		case hasHoldoutFile(refs, heldoutRefs, 2):
+		case hasHoldoutOverlap(refs, heldoutRefs, 2):
 			result.Summary.DuplicateGroups++
+		case hasHoldoutOverlap(groupInvoices[groupID], heldoutInvoices, 2):
+			result.Summary.DuplicateInvoiceGroups++
 		default:
 			result.Documents = append(result.Documents, journal)
+			if len(groupInvoices[groupID]) > 0 {
+				result.Summary.CandidateInvoiceIdentified++
+			}
 			group := groups[groupID]
 			traits := HoldoutTraits(journal, group)
 			result.Summary.FileTypes[traits.FileType]++
@@ -152,9 +176,43 @@ func holdoutFileKeys(group ImageGroup) map[string]struct{} {
 	return keys
 }
 
-func hasHoldoutFile(files map[string]struct{}, counts map[string]int, threshold int) bool {
-	for file := range files {
-		if counts[file] >= threshold {
+type holdoutInvoiceKey struct {
+	direction, taxID, date, number string
+}
+
+var holdoutBangkok = time.FixedZone("ICT", 7*60*60)
+
+func holdoutInvoiceKeys(journal Journal) map[holdoutInvoiceKey]struct{} {
+	party := counterparty(journal)
+	direction := billKindForParty(party.Kind)
+	if direction == "" || len(journal.Vats) == 0 {
+		return nil
+	}
+	keys := make(map[holdoutInvoiceKey]struct{}, len(journal.Vats))
+	for _, vat := range journal.Vats {
+		taxID := validTaxID(vat.CustTaxID)
+		date, hasDate := vat.VatDate.TimeOK()
+		if taxID == "" || (party.TaxID != "" && party.TaxID != taxID) || !hasDate || date.IsZero() {
+			continue
+		}
+		printedNumber, _ := vat.VatDocNo.StringValueOK()
+		number := strings.Map(func(r rune) rune {
+			if r >= '๐' && r <= '๙' {
+				return '0' + r - '๐'
+			}
+			return r
+		}, strings.ToUpper(strings.TrimSpace(printedNumber)))
+		if strings.Trim(number, " -–—0") == "" {
+			continue
+		}
+		keys[holdoutInvoiceKey{direction, taxID, date.In(holdoutBangkok).Format(time.DateOnly), number}] = struct{}{}
+	}
+	return keys
+}
+
+func hasHoldoutOverlap[T comparable](keys map[T]struct{}, counts map[T]int, threshold int) bool {
+	for key := range keys {
+		if counts[key] >= threshold {
 			return true
 		}
 	}

@@ -8,7 +8,11 @@
 // cmd/shopbrain. Nothing here writes to MongoDB.
 package shopbrain
 
-import "time"
+import (
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+)
 
 // Source says where a journal came from. Learning uses the same features
 // for every source; an image journal just also carries example images.
@@ -58,15 +62,17 @@ type rawDetail struct {
 }
 
 type rawVat struct {
-	VatMode   int     `bson:"vatmode"`
-	VatType   int     `bson:"vattype"`
-	VatRate   float64 `bson:"vatrate"`
-	VatBase   float64 `bson:"vatbase"`
-	VatAmount float64 `bson:"vatamount"`
-	ExceptVat float64 `bson:"exceptvat"`
-	CustTaxID string  `bson:"custtaxid"`
-	CustName  string  `bson:"custname"`
-	IsChecked int     `bson:"ischecked"`
+	VatDocNo  bson.RawValue `bson:"vatdocno,omitempty" json:"-"`
+	VatDate   bson.RawValue `bson:"vatdate,omitempty" json:"-"`
+	VatMode   int           `bson:"vatmode"`
+	VatType   int           `bson:"vattype"`
+	VatRate   float64       `bson:"vatrate"`
+	VatBase   float64       `bson:"vatbase"`
+	VatAmount float64       `bson:"vatamount"`
+	ExceptVat float64       `bson:"exceptvat"`
+	CustTaxID string        `bson:"custtaxid"`
+	CustName  string        `bson:"custname"`
+	IsChecked int           `bson:"ischecked"`
 }
 
 type rawTaxDetail struct {
