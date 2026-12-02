@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -219,6 +220,66 @@ func TestColdStartWithoutEnoughPostingAccountsExplainsWhatToAdd(t *testing.T) {
 	err := d.decide(context.Background(), &draft, shopbrain.BookingBill{TotalSatang: 10700}, billRead{})
 	if err != nil || draft.State != DraftInformation || draft.Reason != "posting_accounts_missing" || draft.Advice.Question == "" || len(draft.Advice.Refs) != 0 {
 		t.Fatalf("expected a specific request to complete the chart of accounts: %+v %v", draft, err)
+	}
+}
+
+func TestBookingFallbackRereadsCurrentShopPostingAccounts(t *testing.T) {
+	const shop = "shop-a"
+	bill := shopbrain.BookingBill{TotalSatang: 10700}
+	for _, scenario := range []struct {
+		name, source, state string
+		loadCalls, aiCalls  int
+		unavailable         bool
+	}{
+		{name: "accounts replaced since cache", source: shopbrain.BookingNoHistory, state: DraftReady, loadCalls: 1, aiCalls: 1},
+		{name: "ledger evidence already supplies answer", source: shopbrain.BookingHistory, state: DraftReady},
+		{name: "posting chart unavailable", source: shopbrain.BookingNoHistory, loadCalls: 1, unavailable: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			loads, proposals := 0, 0
+			lines := []shopbrain.BookingLine{{Code: "current-expense", Side: "D", AmountSatang: 10700}, {Code: "current-cash", Side: "C", AmountSatang: 10700}}
+			d := DraftService{
+				Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+					advice := shopbrain.BookingAdvice{Source: scenario.source, Direction: "purchase"}
+					if scenario.source == shopbrain.BookingHistory {
+						advice.Lines = lines
+					} else {
+						advice.Candidates = []shopbrain.CodeName{{Code: "stale-account", Name: "ยกเลิกแล้ว"}}
+					}
+					return advice, nil
+				},
+				LoadAccounts: func(_ context.Context, shopID string) ([]shopbrain.Account, error) {
+					loads++
+					if shopID != shop {
+						t.Fatalf("unexpected chart owner: %q", shopID)
+					}
+					if scenario.unavailable {
+						return nil, errors.New("database unavailable")
+					}
+					return []shopbrain.Account{{Code: "current-expense", Name: "ค่าใช้จ่าย"}, {Code: "current-cash", Name: "เงินสด"}}, nil
+				},
+				Fallback: func(_ context.Context, _ shopbrain.BookingBill, advice shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+					proposals++
+					if len(advice.Candidates) != 2 || advice.Candidates[0].Code != "current-cash" || advice.Candidates[1].Code != "current-expense" {
+						t.Fatalf("Gemini received old or incomplete accounts: %+v", advice.Candidates)
+					}
+					return lines, nil
+				},
+			}
+			draft := Draft{Source: Source{ShopID: shop}}
+			err := d.decide(context.Background(), &draft, bill, billRead{})
+			var failure *ProcessingError
+			if scenario.unavailable {
+				if !errors.As(err, &failure) || !failure.Retryable || failure.Code != "posting_chart_unavailable" {
+					t.Fatalf("chart outage must be retryable: %v", err)
+				}
+			} else if err != nil || draft.State != scenario.state {
+				t.Fatalf("unexpected draft state %q: %v", draft.State, err)
+			}
+			if loads != scenario.loadCalls || proposals != scenario.aiCalls {
+				t.Fatalf("chart loads=%d and Gemini calls=%d", loads, proposals)
+			}
+		})
 	}
 }
 

@@ -72,9 +72,10 @@ type Draft struct {
 }
 
 type DraftService struct {
-	Store    *Store
-	Advise   func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error)
-	Fallback func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error)
+	Store        *Store
+	Advise       func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error)
+	LoadAccounts func(context.Context, string) ([]shopbrain.Account, error)
+	Fallback     func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error)
 }
 
 func (s *Store) draftsCollection() *mongo.Collection {
@@ -276,6 +277,13 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	advice, err := s.Advise(ctx, draft.Source.ShopID, bill)
 	if err != nil {
 		return &ProcessingError{Code: "shop_knowledge_unavailable", Retryable: true}
+	}
+	if advice.Source == shopbrain.BookingNoHistory && s.LoadAccounts != nil {
+		accounts, err := s.LoadAccounts(ctx, draft.Source.ShopID)
+		if err != nil {
+			return &ProcessingError{Code: "posting_chart_unavailable", Retryable: true}
+		}
+		advice.Candidates = shopbrain.BookingChartCandidates(accounts, bill, advice.Direction)
 	}
 	if advice.Source == shopbrain.BookingNoHistory && len(advice.Candidates) >= 2 && s.Fallback != nil {
 		lines, err := s.Fallback(ctx, bill, advice)

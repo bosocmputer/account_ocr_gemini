@@ -79,7 +79,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		Store: store, Model: configs.OCR_MODEL_NAME, Manifest: catalog.Get, Fetch: fetcher.Fetch, Extract: ocr.Extract,
 	}
 	drafts := &booking.DraftService{
-		Store: store, Fallback: ocr.ProposeBooking,
+		Store: store, LoadAccounts: shopbrain.LoadBookingAccounts, Fallback: ocr.ProposeBooking,
 		Advise: func(ctx context.Context, shopID string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 			b, err := brain.Brain(ctx, shopID, false)
 			if err != nil {

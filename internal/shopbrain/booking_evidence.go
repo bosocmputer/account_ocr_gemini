@@ -192,7 +192,7 @@ func (b *Brain) applyBookingHistory(answer *BookingAdvice, bill BookingBill, way
 	switch len(ways) {
 	case 0:
 		answer.Source = BookingNoHistory
-		answer.Candidates = b.bookingChartCandidates(bill, answer.Direction)
+		answer.Candidates = BookingChartCandidates(b.Master.Accounts, bill, answer.Direction)
 	case 1:
 		entries := ways[0].entries
 		answer.Source, answer.Refs = BookingHistory, bookingReferences(entries)
@@ -376,14 +376,15 @@ func bookingDescription(text string) string {
 	return normalizeDescription(bookingPaymentTerms.Replace(text))
 }
 
-func (b *Brain) bookingChartCandidates(bill BookingBill, direction string) []CodeName {
+// BookingChartCandidates limits fallback proposals to relevant posting accounts.
+func BookingChartCandidates(accounts []Account, bill BookingBill, direction string) []CodeName {
 	description := normalizeDescription(bill.Description)
 	type candidate struct {
 		CodeName
 		score int
 	}
-	rows := make([]candidate, 0, len(b.Master.Accounts))
-	for _, a := range b.Master.Accounts {
+	rows := make([]candidate, 0, len(accounts))
+	for _, a := range accounts {
 		if !a.AllowsPosting() || strings.TrimSpace(a.Code) == "" || strings.TrimSpace(a.Name) == "" {
 			continue
 		}
