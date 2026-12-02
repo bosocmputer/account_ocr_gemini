@@ -13,6 +13,70 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestRetryParkedDraftUsesCompletedEvidenceAndRejectsStaleRequests(t *testing.T) {
+	store, ctx := testStore(t)
+	job, evidence := bookingEvidenceFixture(t, store, ctx, "S-01")
+	lease, err := store.Claim(ctx, "shop-a", time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Advance(ctx, lease, evidence, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	lease, err = store.Claim(ctx, "shop-a", time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.park(ctx, lease, "posting_chart_unavailable", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	parked, err := store.Get(ctx, "shop-a", job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogSource := job.Source
+	router := gin.New()
+	Handlers{Store: store, Authorize: func(context.Context, string, string) error { return nil },
+		ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil },
+		Resolve: func(context.Context, string, []string) (map[string]Source, error) {
+			return map[string]Source{job.Source.GroupID: catalogSource}, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
+	path := "/jobs/" + job.ID
+	if response := requestBooking(router, "GET", path+"?shopid=shop-a", "shop-a", ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"can_retry_draft":true`) {
+		t.Fatalf("parked draft exposed no recovery action: %d %s", response.Code, response.Body)
+	}
+	body := fmt.Sprintf(`{"shopid":"shop-a","action":"retry_draft","expected_revision":%d}`, parked.Revision)
+	catalogSource.Version = strings.Repeat("c", 64)
+	if changed := requestBooking(router, "POST", path+"/actions", "shop-a", body); changed.Code != http.StatusConflict || !strings.Contains(changed.Body.String(), "source_changed") {
+		t.Fatalf("a replacement source should not reuse the previous page evidence: %d %s", changed.Code, changed.Body)
+	}
+	catalogSource = job.Source
+	if response := requestBooking(router, "POST", path+"/actions", "shop-a", body); response.Code != http.StatusOK {
+		t.Fatalf("retry did not queue draft: %d %s", response.Code, response.Body)
+	}
+	if response := requestBooking(router, "POST", path+"/actions", "shop-a", body); response.Code != http.StatusConflict {
+		t.Fatalf("repeated stale request should conflict: %d %s", response.Code, response.Body)
+	}
+	worker := NewWorker(store, testProcessor{
+		read: func(context.Context, Source) (string, error) { t.Fatal("OCR was repeated"); return "", nil },
+		draft: func(_ context.Context, job Job) (string, error) {
+			last := job.Events[len(job.Events)-2]
+			if job.Stage != StageDraft || job.EvidenceID != evidence || job.StageAttempt != 1 || last.Actor != "accountant" || last.Reason != "draft_retry_requested" {
+				t.Fatalf("retry lost its checkpoint or audit information: %+v", job)
+			}
+			return "recovered-draft", nil
+		},
+	})
+	if ran, err := worker.RunOne(ctx, "shop-a"); !ran || err != nil {
+		t.Fatalf("draft retry did not finish: %t %v", ran, err)
+	}
+	recovered, err := store.Get(ctx, "shop-a", job.ID)
+	if err != nil || recovered.DraftID != "recovered-draft" || recovered.Status != StatusCompleted {
+		t.Fatalf("expected completed draft: %+v %v", recovered, err)
+	}
+}
+
 func TestCancelActivePDFAndRetryOnlyMissingPages(t *testing.T) {
 	store, ctx := testStore(t)
 	job := submitFixture(t, ctx, store, "shop-a", time.Now())

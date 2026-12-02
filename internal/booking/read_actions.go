@@ -18,6 +18,7 @@ type readAction string
 const (
 	readCancel readAction = "cancel"
 	readRetry  readAction = "retry"
+	draftRetry readAction = "retry_draft"
 )
 
 type readActionRequest struct {
@@ -45,13 +46,28 @@ func availableReadActions(job Job) []readAction {
 	return nil
 }
 
+func canRetryDraft(job Job) bool {
+	if job.Stage != StageDraft || job.Status != StatusNeedsAction || !identifier.MatchString(job.EvidenceID) || len(job.Events) == 0 {
+		return false
+	}
+	switch job.Events[len(job.Events)-1].Reason {
+	case "posting_chart_unavailable", "shop_knowledge_unavailable", "draft_store_unavailable", "stage_timeout", "attempt_limit",
+		"gemini_unavailable", "gemini_credentials_invalid", "provider_rate_limited", "provider_incomplete_output", "provider_invalid_output":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h Handlers) writeJob(c *gin.Context, status int, job Job) {
 	view := struct {
 		Job
-		ReadActions []readAction `json:"read_actions,omitempty"`
+		ReadActions   []readAction `json:"read_actions,omitempty"`
+		CanRetryDraft bool         `json:"can_retry_draft,omitempty"`
 	}{Job: job}
 	if h.ReviewActor != nil {
 		view.ReadActions = availableReadActions(job)
+		view.CanRetryDraft = canRetryDraft(job)
 	}
 	c.JSON(status, view)
 }
@@ -62,7 +78,7 @@ func (h Handlers) readAction(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
-	if !identifier.MatchString(id) || req.ExpectedRevision < 1 || (req.Action != readCancel && req.Action != readRetry) {
+	if !identifier.MatchString(id) || req.ExpectedRevision < 1 || (req.Action != readCancel && req.Action != readRetry && req.Action != draftRetry) {
 		writeError(c, ErrInput)
 		return
 	}
@@ -72,11 +88,12 @@ func (h Handlers) readAction(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if req.ExpectedRevision != job.Revision || !slices.Contains(availableReadActions(job), req.Action) {
+	allowed := slices.Contains(availableReadActions(job), req.Action) || (req.Action == draftRetry && canRetryDraft(job))
+	if req.ExpectedRevision != job.Revision || !allowed {
 		writeError(c, ErrVersionConflict)
 		return
 	}
-	if req.Action == readRetry {
+	if req.Action != readCancel {
 		if err := h.checkCurrentSource(ctx, job.Source); err != nil {
 			writeError(c, err)
 			return
@@ -87,7 +104,7 @@ func (h Handlers) readAction(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	updated, err := h.Store.changeReadJob(ctx, job, req.Action, actor, time.Now())
+	updated, err := h.Store.changeJobStage(ctx, job, req.Action, actor, time.Now())
 	if err != nil {
 		writeError(c, err)
 		return
@@ -95,21 +112,24 @@ func (h Handlers) readAction(c *gin.Context) {
 	h.writeJob(c, http.StatusOK, updated)
 }
 
-func (s *Store) changeReadJob(ctx context.Context, job Job, action readAction, actor string, now time.Time) (Job, error) {
+func (s *Store) changeJobStage(ctx context.Context, job Job, action readAction, actor string, now time.Time) (Job, error) {
 	now = now.UTC()
 	event := Event{
-		Sequence: job.Revision + 1, Stage: StageEvidence, Status: StatusCancelled,
+		Sequence: job.Revision + 1, Stage: job.Stage, Status: StatusCancelled,
 		Attempt: job.Attempt, At: now, Actor: actor, Reason: "cancelled_by_user",
 	}
 	set := bson.M{"updated_at": now, "status": StatusCancelled}
 	unset := bson.M{"lease_until": "", "next_attempt_at": ""}
-	if action == readRetry {
+	if action != readCancel {
 		event.Status, event.Reason = StatusQueued, "retry_requested"
+		if action == draftRetry {
+			event.Reason = "draft_retry_requested"
+		}
 		set = bson.M{"updated_at": now, "status": StatusQueued, "stage_attempt": 0, "next_attempt_at": now, "interactive": true}
 		delete(unset, "next_attempt_at")
 	}
 	filter := jobScope(job.Source.ShopID, job.ID)
-	filter["stage"], filter["status"], filter["revision"] = StageEvidence, job.Status, job.Revision
+	filter["stage"], filter["status"], filter["revision"] = job.Stage, job.Status, job.Revision
 	var updated Job
 	err := s.jobs.FindOneAndUpdate(ctx, filter, bson.M{
 		"$set": set, "$unset": unset, "$inc": bson.M{"revision": 1}, "$push": bson.M{"events": event},
