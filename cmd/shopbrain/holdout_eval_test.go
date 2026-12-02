@@ -169,6 +169,11 @@ func TestHoldoutReplayRecomputesReviewedCountsAndUsageFromCapturedCases(t *testi
 	}
 	shop := &approved.Shops[0]
 	doc := &shop.Documents[0]
+	doc.Label.Pages[0]["document_type"] = booking.Observed{State: booking.ObservationFound, Text: "ใบเสร็จรับเงิน"}
+	doc.Label.Pages[0]["document_date"] = booking.Observed{State: booking.ObservationFound, Text: "2026-11-30"}
+	doc.Label.Pages[0]["total"] = booking.Observed{State: booking.ObservationFound, Text: "10.00"}
+	doc.Label.Pages[0]["seller_tax_id"] = booking.Observed{State: booking.ObservationMissing}
+	doc.Label.Pages[0]["buyer_tax_id"] = booking.Observed{State: booking.ObservationMissing}
 	doc.Label.Lines = []shopbrain.BookingLine{{Code: "100", Side: "D", AmountSatang: 1000}, {Code: "200", Side: "C", AmountSatang: 1000}}
 	zero := int64(0)
 	doc.Label.VAT = &booking.HoldoutTaxLabel{Amount: &zero}

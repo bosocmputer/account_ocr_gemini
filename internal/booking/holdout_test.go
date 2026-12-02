@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"errors"
+	"maps"
 	"os/exec"
 	"testing"
 	"time"
@@ -91,7 +92,14 @@ func TestHoldoutCountsFailedOCRInLabeledDenominators(t *testing.T) {
 func TestHoldoutCountsVerifiedReadyDraftsOnlyWithCompleteAccountingLabels(t *testing.T) {
 	zero := int64(0)
 	lines := []shopbrain.BookingLine{{Code: "100", Side: "D", AmountSatang: 1000}, {Code: "200", Side: "C", AmountSatang: 1000}}
-	pages := []map[string]Observed{{"document_number": {State: ObservationFound, Text: "INV-1"}}}
+	pages := []map[string]Observed{{
+		"document_type":   {State: ObservationFound, Text: "ใบเสร็จรับเงิน"},
+		"document_date":   {State: ObservationFound, Text: "2026-11-30"},
+		"document_number": {State: ObservationFound, Text: "INV-1"},
+		"total":           {State: ObservationFound, Text: "10.00"},
+		"seller_tax_id":   {State: ObservationFound, Text: "0105500000011"},
+		"buyer_tax_id":    {State: ObservationMissing},
+	}}
 	label := HoldoutLabel{State: DraftReady, Lines: lines, Pages: pages, VAT: &HoldoutTaxLabel{Amount: &zero}, WHT: &HoldoutTaxLabel{Amount: &zero}}
 	noTax := TaxReview{State: TaxNotApplicable, AmountSatang: &zero}
 	draft := HoldoutObservation{ShopID: "shop", PageCount: 1, Pages: pages, State: DraftReady, Lines: lines, VAT: noTax, WHT: noTax}
@@ -99,7 +107,33 @@ func TestHoldoutCountsVerifiedReadyDraftsOnlyWithCompleteAccountingLabels(t *tes
 	if err := report.Score(draft, label); err != nil {
 		t.Fatal(err)
 	}
-	draft.Pages = []map[string]Observed{{"document_number": {State: ObservationFound, Text: "INV-2"}}}
+	partial := label
+	partial.Pages = []map[string]Observed{{"document_number": pages[0]["document_number"]}}
+	if err := report.Score(draft, partial); err != nil {
+		t.Fatal(err)
+	}
+	undocumentedOtherPage := label
+	undocumentedOtherPage.Pages = []map[string]Observed{pages[0], {}}
+	twoPageDraft := draft
+	twoPageDraft.PageCount, twoPageDraft.Pages = 2, undocumentedOtherPage.Pages
+	if err := report.Score(twoPageDraft, undocumentedOtherPage); err != nil {
+		t.Fatal(err)
+	}
+	partialTax := label
+	vat := int64(70)
+	partialTax.VAT = &HoldoutTaxLabel{Amount: &vat}
+	taxedDraft := draft
+	taxedDraft.VAT = TaxReview{State: DraftReady, AmountSatang: &vat}
+	if err := report.Score(taxedDraft, partialTax); err != nil {
+		t.Fatal(err)
+	}
+	base := int64(1000)
+	partialTax.VAT.Base, taxedDraft.VAT.BaseSatang = &base, &base
+	if err := report.Score(taxedDraft, partialTax); err != nil {
+		t.Fatal(err)
+	}
+	draft.Pages = []map[string]Observed{maps.Clone(pages[0])}
+	draft.Pages[0]["document_number"] = Observed{State: ObservationFound, Text: "INV-2"}
 	if err := report.Score(draft, label); err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +142,11 @@ func TestHoldoutCountsVerifiedReadyDraftsOnlyWithCompleteAccountingLabels(t *tes
 	if err := report.Score(draft, label); err != nil {
 		t.Fatal(err)
 	}
-	if report.VerifiedReadyDrafts != 1 || report.Shops["shop"].VerifiedReadyDrafts != 1 {
-		t.Fatalf("missing review labels or mismatched OCR counted as verified: %+v", report)
+	if report.VerifiedReadyDrafts != 2 || report.Shops["shop"].VerifiedReadyDrafts != 2 {
+		t.Fatalf("partial review or mismatched OCR counted as verified: %+v", report)
+	}
+	if report.Shops["shop"].OCR["document_number"].Labels != 7 || report.Shops["shop"].VAT.Matches != 7 {
+		t.Fatalf("partial reviews should still score their labeled fields: %+v", report.Shops["shop"])
 	}
 }
 

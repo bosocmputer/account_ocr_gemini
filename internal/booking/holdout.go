@@ -324,12 +324,30 @@ func (r *HoldoutReport) Score(outcome HoldoutObservation, label HoldoutLabel) er
 	if outcome.PageCount > 0 {
 		matchedOCR := shop.scoreOCR(label.Pages, outcome.Pages)
 		matchedBooking := shop.scoreDraft(label, outcome)
-		if matchedOCR && matchedBooking {
+		if matchedOCR && matchedBooking && holdoutCoversBookingOCR(label.Pages) {
 			shop.VerifiedReadyDrafts++
 			r.VerifiedReadyDrafts++
 		}
 	}
 	return nil
+}
+
+func holdoutCoversBookingOCR(pages []map[string]Observed) bool {
+	for _, field := range []string{"document_type", "document_date", "total", "document_number", "seller_tax_id", "buyer_tax_id"} {
+		found, absent := false, len(pages) > 0
+		for _, page := range pages {
+			fact := page[field]
+			found = found || fact.State == ObservationFound
+			absent = absent && fact.State == ObservationMissing
+		}
+		// Identifiers can be absent on legitimate receipts. Confirm absence
+		// across the document instead of inferring it from an unchecked page.
+		mayBeAbsent := field == "document_number" || field == "seller_tax_id" || field == "buyer_tax_id"
+		if !found && !(mayBeAbsent && absent) {
+			return false
+		}
+	}
+	return true
 }
 
 func validHoldoutLabel(label HoldoutLabel, pageCount int) bool {
@@ -433,7 +451,12 @@ func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservat
 		s.ReviewTimes.Count++
 		s.ReviewTimes.TotalMilliseconds += *label.ReviewMilliseconds
 	}
-	return draft.Failure == "" && draft.State == DraftReady && label.State == DraftReady && matchedLines && matchedVAT && matchedWHT
+	return draft.Failure == "" && draft.State == DraftReady && label.State == DraftReady && matchedLines &&
+		matchedVAT && completeHoldoutTax(label.VAT) && matchedWHT && completeHoldoutTax(label.WHT)
+}
+
+func completeHoldoutTax(label *HoldoutTaxLabel) bool {
+	return label != nil && label.Amount != nil && (*label.Amount == 0 || (*label.Amount > 0 && label.Base != nil && *label.Base > 0))
 }
 
 func holdoutLineTotals(lines []shopbrain.BookingLine) (map[[2]string]int64, bool) {
