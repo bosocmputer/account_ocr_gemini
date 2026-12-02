@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -18,22 +19,38 @@ func TestBookingQueueLoad(t *testing.T) {
 	if os.Getenv("BOOKING_RUN_LOAD_TEST") != "1" {
 		t.Skip("set BOOKING_RUN_LOAD_TEST=1 to run the 3,000-page queue fixture")
 	}
+	t.Run("separate_shops", func(t *testing.T) { runBookingQueueLoad(t, false) })
+	t.Run("shared_shop", func(t *testing.T) { runBookingQueueLoad(t, true) })
+}
+
+func runBookingQueueLoad(t *testing.T, sharedShop bool) {
+	t.Helper()
 	store, _, submit := bookingQueueFixture(t)
 	ctx, stop := context.WithTimeout(t.Context(), 90*time.Second)
 	defer stop()
-	const shops, perShop, perDocument = 20, 50, 3
-	const total = shops * perShop
-	const reviewShop, reviewGroup = "shop-19", "receipt-49"
-	const rateShop, invalidShop, failedGroup = "shop-00", "shop-01", "receipt-00"
+	const operators, perOperator, perDocument = 20, 50, 3
+	const total = operators * perOperator
+	sourceFor := func(operator, document int) Source {
+		shopID := fmt.Sprintf("shop-%02d", operator)
+		if sharedShop {
+			shopID = "shop-shared"
+		}
+		return Source{ShopID: shopID, GroupID: fmt.Sprintf("operator-%02d-receipt-%02d", operator, document), Version: fixtureVersion}
+	}
+	review := sourceFor(operators-1, perOperator-1)
+	throttledSource := sourceFor(0, 0)
+	invalidSource := sourceFor(1, 0)
 
 	started := time.Now()
 	var requests sync.WaitGroup
-	batches := make([]Batch, shops)
-	for i := range shops {
+	startRequests := make(chan struct{})
+	batches := make([]Batch, operators)
+	for i := range operators {
 		requests.Go(func() {
-			req := submitRequest{ShopID: fmt.Sprintf("shop-%02d", i), SubmissionID: "upload", RetryUnready: true, Groups: make([]GroupRequest, perShop)}
+			<-startRequests
+			req := submitRequest{ShopID: sourceFor(i, 0).ShopID, SubmissionID: fmt.Sprintf("upload-%02d", i), RetryUnready: true, Groups: make([]GroupRequest, perOperator)}
 			for j := range req.Groups {
-				req.Groups[j] = GroupRequest{GroupID: fmt.Sprintf("receipt-%02d", j)}
+				req.Groups[j] = GroupRequest{GroupID: sourceFor(i, j).GroupID}
 			}
 			body, err := json.Marshal(req)
 			if err != nil {
@@ -43,18 +60,23 @@ func TestBookingQueueLoad(t *testing.T) {
 			batches[i] = submit(string(body))
 		})
 	}
+	close(startRequests)
 	requests.Wait()
+	jobIDs := make(map[string]bool, total)
+	batchIDs := make(map[string]bool, operators)
 	for _, batch := range batches {
-		if len(batch.Outcomes) != perShop {
-			t.Fatalf("batch %s accepted %d of %d", batch.ID, len(batch.Outcomes), perShop)
+		if len(batch.Outcomes) != perOperator || batch.ID == "" || batchIDs[batch.ID] {
+			t.Fatalf("expected a separate batch with %d outcomes for each operator, got %s with %d", perOperator, batch.ID, len(batch.Outcomes))
 		}
+		batchIDs[batch.ID] = true
 		for _, outcome := range batch.Outcomes {
-			if outcome.JobID == "" || outcome.ErrorCode != "" {
+			if outcome.JobID == "" || outcome.ErrorCode != "" || jobIDs[outcome.JobID] {
 				t.Fatalf("invalid intake outcome: %+v", outcome)
 			}
+			jobIDs[outcome.JobID] = true
 		}
 	}
-	reviewJob := batches[shops-1].Outcomes[perShop-1].JobID
+	reviewJob := batches[operators-1].Outcomes[perOperator-1].JobID
 
 	var pageCount atomic.Int32
 	var throttled atomic.Bool
@@ -63,13 +85,11 @@ func TestBookingQueueLoad(t *testing.T) {
 	startedBulk := make(chan struct{})
 	worker := NewWorker(store, testProcessor{
 		read: func(_ context.Context, source Source) (string, error) {
-			if source.GroupID == failedGroup {
-				switch {
-				case source.ShopID == rateShop && throttled.CompareAndSwap(false, true):
-					return "", &ProcessingError{Code: "provider_rate_limited", Retryable: true}
-				case source.ShopID == invalidShop:
-					return "", &ProcessingError{Code: "invalid_pdf"}
-				}
+			switch {
+			case source == throttledSource && throttled.CompareAndSwap(false, true):
+				return "", &ProcessingError{Code: "provider_rate_limited", Retryable: true}
+			case source == invalidSource:
+				return "", &ProcessingError{Code: "invalid_pdf"}
 			}
 			pagesMu.Lock()
 			pages[source]++
@@ -100,7 +120,7 @@ func TestBookingQueueLoad(t *testing.T) {
 		t.Fatal("bulk processing did not start")
 	}
 	reviewAt := time.Now()
-	priority := submit(`{"shopid":"shop-19","submission_id":"open-review","groups":[{"group_id":"receipt-49"}]}`)
+	priority := submit(fmt.Sprintf(`{"shopid":%q,"submission_id":"open-review","groups":[{"group_id":%q}]}`, review.ShopID, review.GroupID))
 	if priority.Outcomes[0].JobID != reviewJob {
 		t.Fatalf("priority review created a second job: %+v", priority.Outcomes)
 	}
@@ -129,11 +149,14 @@ func TestBookingQueueLoad(t *testing.T) {
 	if err := cursor.All(ctx, &jobs); err != nil || len(jobs) != total || pageCount.Load() != (total-1)*perDocument {
 		t.Fatalf("jobs=%d successful page checkpoints=%d, error=%v", len(jobs), pageCount.Load(), err)
 	}
+	pagesMu.Lock()
+	checkpoints := maps.Clone(pages)
+	pagesMu.Unlock()
 
 	var firstDraft, lastBackground, foreground time.Time
 	var draftTimes, queueWait []time.Duration
 	for _, job := range jobs {
-		if job.Source.ShopID == invalidShop && job.Source.GroupID == failedGroup {
+		if job.Source == invalidSource {
 			if job.Status != StatusNeedsAction || job.Events[len(job.Events)-1].Reason != "invalid_pdf" {
 				t.Fatalf("bad file did not park: %+v", job)
 			}
@@ -141,6 +164,9 @@ func TestBookingQueueLoad(t *testing.T) {
 		}
 		if job.Status != StatusCompleted || job.DraftID == "" {
 			t.Fatalf("draft did not finish: %+v", job)
+		}
+		if checkpoints[job.Source] != perDocument {
+			t.Fatalf("job %s checkpointed %d pages, want %d", job.ID, checkpoints[job.Source], perDocument)
 		}
 		var passes, retries int
 		for i, event := range job.Events {
@@ -157,7 +183,7 @@ func TestBookingQueueLoad(t *testing.T) {
 				}
 			}
 		}
-		wantRetry := job.Source.ShopID == rateShop && job.Source.GroupID == failedGroup
+		wantRetry := job.Source == throttledSource
 		if passes != 1 || retries > 1 || (retries == 1) != wantRetry {
 			t.Fatalf("duplicate draft or wrong retries for %s: draft=%d retry=%d", job.ID, passes, retries)
 		}
@@ -165,13 +191,16 @@ func TestBookingQueueLoad(t *testing.T) {
 			firstDraft = job.UpdatedAt
 		}
 		if job.ID == reviewJob {
+			if !job.Interactive {
+				t.Fatal("opening review did not promote the existing job")
+			}
 			foreground = job.UpdatedAt
 		} else if job.UpdatedAt.After(lastBackground) {
 			lastBackground = job.UpdatedAt
 		}
 		draftTimes = append(draftTimes, job.UpdatedAt.Sub(job.CreatedAt))
 	}
-	if foreground.IsZero() || !foreground.Before(lastBackground) {
+	if foreground.Before(reviewAt.Truncate(time.Millisecond)) || !foreground.Before(lastBackground) {
 		t.Fatalf("requested document did not finish before the bulk queue: foreground=%v background=%v", foreground, lastBackground)
 	}
 	slices.Sort(draftTimes)
