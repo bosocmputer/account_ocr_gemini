@@ -29,7 +29,7 @@ const mcpInstructions = `สมองร้าน (Shop Brain) — คลัง�
 1. อ่านชื่อและเลขผู้เสียภาษีของผู้ขายและผู้ซื้อทั้งสองฝั่ง วันที่บนบิล (doc_date รูปแบบ YYYY-MM-DD) เลขที่บิล รายการสินค้า/บริการ ยอดรวม VAT และหัก ณ ที่จ่าย
 2. เรียก suggest_booking โดยส่ง seller_name, seller_taxid, buyer_name, buyer_taxid และ doc_date เท่าที่อ่านได้ ให้เครื่องมือแยกบิลซื้อ/ขายและเลือกกฎตามวันที่บิล ถ้าไม่ทราบ docformat สามารถเว้นได้ ถ้า bill_type เป็น unknown ให้ถามยืนยันหัวบิล
 3. ตอบผู้ใช้: วิธีลงบัญชี Dr/Cr พร้อมยอดตามที่เครื่องมือคำนวณ แล้วแสดงรายการอ้างอิง ทุกรายการที่ได้มา ด้วยรายละเอียดจริง: เลขที่เอกสาร วันที่ คู่ค้า คำอธิบาย บรรทัดบัญชีพร้อมยอด VAT และหัก ณ ที่จ่าย
-4. แจ้ง "ข้อควรตรวจ" ทุกข้อที่เครื่องมือให้มา เช่น VAT ไม่ตรงอัตรา หรือชื่อคู่ค้าไม่ชัด (ถามผู้ใช้ แล้วเรียกใหม่ด้วย party_code)
+4. แจ้ง "ข้อควรตรวจ" ทุกข้อที่เครื่องมือให้มา เช่น VAT ไม่ตรงอัตรา หรือชื่อคู่ค้าไม่ชัด (ถามผู้ใช้ แล้วเรียกใหม่ด้วย party_code) ถ้า needs_account_review เป็น true ให้แจ้งว่าต้องให้นักบัญชีตรวจบัญชีก่อนใช้ร่าง และแนบรายการอ้างอิงตามเดิม
 
 คำถามเกี่ยวกับข้อมูลร้าน:
 - ค้นรายการที่บันทึกแล้ว: search_journals (ช่วงวันที่ คู่ค้า บัญชี คำค้น ยอดเงิน ที่มา)
@@ -165,7 +165,7 @@ func (h *Handlers) newMCPServer(ctx context.Context, a mcpAuth) *mcp.Server {
 
 	addMCPTool(h, a, s, &mcp.Tool{Name: "suggest_booking", Annotations: ro,
 		Description: "บิล/รายการนี้ต้องลงบัญชีอย่างไร: ใส่ข้อมูลที่อ่านจากบิล (ชื่อคู่ค้า เลขผู้เสียภาษีคู่ค้า รายการ ยอดรวม VAT หัก ณ ที่จ่าย) ได้วิธีลง Dr/Cr ตามที่ร้านเคยลง พร้อมยอดที่ระบบคำนวณ (Dr = Cr) ข้อควรตรวจ และรายการอ้างอิง ล่าสุดของร้านแบบรายละเอียดเต็ม ถ้าสมองไม่มั่นใจจะตอบ known=false พร้อมวิธีที่เคยลงให้ผู้ใช้เลือก"},
-		func(_ context.Context, b *Brain, in mcpSuggestInput) (string, any, error) {
+		func(ctx context.Context, b *Brain, in mcpSuggestInput) (string, any, error) {
 			if _, _, header := in.billParties(); !header && strings.TrimSpace(in.PartyName+in.TaxID+in.PartyCode+in.Description+in.DocFormat) == "" {
 				return "", nil, errors.New("กรุณาระบุหัวบิลหรืออย่างน้อยหนึ่งอย่าง: party_name, taxid, party_code, description หรือ docformat")
 			}
@@ -178,6 +178,19 @@ func (h *Handlers) newMCPServer(ctx context.Context, a mcpAuth) *mcp.Server {
 			sg, err := b.suggestWithKnowledge(in, items, time.Now())
 			if err != nil {
 				return "", nil, err
+			}
+			if h.ReadPostingAccounts != nil && sg.Booking != nil && len(sg.Booking.Lines) > 0 {
+				codes := make([]string, 0, len(sg.Booking.Lines))
+				for _, line := range sg.Booking.Lines {
+					codes = append(codes, line.AccountCode)
+				}
+				chart, err := h.ReadPostingAccounts(ctx, a.shopID, codes)
+				if err != nil {
+					sg.NeedsAccountReview = true
+					sg.Warnings = append(sg.Warnings, "ตรวจผังบัญชีล่าสุดไม่สำเร็จ กรุณาตรวจบัญชีก่อนนำไปใช้")
+				} else {
+					sg.verifyPostingChart(chart)
+				}
 			}
 			return sg.text(), sg, nil
 		})

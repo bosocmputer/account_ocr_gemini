@@ -91,7 +91,8 @@ func (b *Brain) suggestWithKnowledge(in mcpSuggestInput, items []KnowledgeItem, 
 			s.Refs[i].SameWay = &same
 		}
 		s.RefsNote = fmt.Sprintf("รายการอ้างอิงที่ร้านเคยบันทึก %d จาก %d รายการ", len(s.Refs), s.RefsTotal)
-	} else if s.Booking != nil {
+	}
+	if s.Booking != nil {
 		b.applyRemaps(&s, remapsFor(items, day))
 	}
 	if len(s.AppliedKnowledge) > 0 {

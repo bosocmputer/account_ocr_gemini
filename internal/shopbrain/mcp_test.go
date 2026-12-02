@@ -93,7 +93,7 @@ func (m *memTokens) LogCall(_ context.Context, c MCPCall) error {
 	return nil
 }
 
-func mcpTestServer(t *testing.T) (*httptest.Server, *memTokens, string) {
+func mcpTestServer(t *testing.T, configure ...func(*Handlers)) (*httptest.Server, *memTokens, string) {
 	t.Helper()
 	m, js, g := fixture()
 	svc := &Service{TTL: time.Minute,
@@ -102,6 +102,9 @@ func mcpTestServer(t *testing.T) (*httptest.Server, *memTokens, string) {
 		}}
 	tokens := newMemTokens()
 	h := &Handlers{Svc: svc, Tokens: tokens}
+	for _, fn := range configure {
+		fn(h)
+	}
 	plain, rec, err := NewMCPToken("SHOP1", "test", time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -110,6 +113,30 @@ func mcpTestServer(t *testing.T) (*httptest.Server, *memTokens, string) {
 	srv := httptest.NewServer(h.MCPHandler())
 	t.Cleanup(srv.Close)
 	return srv, tokens, plain
+}
+
+func TestMCPSuggestBookingFlagsClosedAccountAndKeepsReferences(t *testing.T) {
+	srv, _, token := mcpTestServer(t, func(h *Handlers) {
+		h.ReadPostingAccounts = func(_ context.Context, shopID string, codes []string) ([]Account, error) {
+			if shopID != "SHOP1" || len(codes) != 3 {
+				t.Errorf("unexpected chart lookup scope: %s %v", shopID, codes)
+			}
+			return []Account{{Code: "11541", Name: "ภาษีซื้อ"}, {Code: "11111", Name: "เงินสด"}}, nil
+		}
+	})
+	result, err := connect(t, srv.URL, token).CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "suggest_booking", Arguments: map[string]any{"taxid": "0105500000001", "total_amount": 1070, "vat_amount": 70},
+	})
+	if err != nil || result == nil || result.IsError || len(result.Content) != 2 {
+		t.Fatalf("unexpected MCP reply: %+v %v", result, err)
+	}
+	var suggestion Suggestion
+	if err := json.Unmarshal([]byte(result.Content[1].(*mcp.TextContent).Text), &suggestion); err != nil || !suggestion.NeedsAccountReview || len(suggestion.Refs) != 3 {
+		t.Fatalf("expected account review with all original evidence: %+v %v", suggestion, err)
+	}
+	if text := result.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(text, "ต้องตรวจบัญชี") || !strings.Contains(text, "อ้างอิง 1:") {
+		t.Fatalf("MCP text omitted the review status or references: %s", text)
+	}
 }
 
 type bearerRT struct{ token string }

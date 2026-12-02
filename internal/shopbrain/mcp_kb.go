@@ -324,26 +324,27 @@ type Suggestion struct {
 	Shop              *ShopProfile    `json:"shop,omitempty"`
 	AppliedKnowledge  []KnowledgeItem `json:"applied_knowledge"`
 
-	Known           bool         `json:"known"`
-	Level           Level        `json:"level,omitempty"`
-	MatchedBy       string       `json:"matched_by,omitempty"` // the key in words
-	PatternID       string       `json:"pattern_id,omitempty"`
-	Seen            int          `json:"seen,omitempty"`        // journals under the key
-	Consistency     float64      `json:"consistency,omitempty"` // share booked the winning way (recency-weighted)
-	Party           *PartyMatch  `json:"party,omitempty"`
-	PartyCandidates []PartyMatch `json:"party_candidates,omitempty"`
-	DocFormat       string       `json:"docformat"`
-	DocFormatsTried []string     `json:"docformats_tried,omitempty"`
-	Booking         *ShapeView   `json:"booking,omitempty"`
-	AmountNotes     []string     `json:"amount_notes,omitempty"`
-	Warnings        []string     `json:"warnings,omitempty"`
-	Reason          string       `json:"reason,omitempty"`
-	Checks          []LevelCheck `json:"level_checks,omitempty"`
-	OtherWays       []OtherWay   `json:"other_ways,omitempty"`
-	RefsNote        string       `json:"refs_note"`
-	RefsTotal       int          `json:"refs_total"`
-	Refs            []RefJournal `json:"refs"`
-	TopAccounts     []mcpAccount `json:"top_accounts,omitempty"`
+	Known              bool         `json:"known"`
+	NeedsAccountReview bool         `json:"needs_account_review,omitempty"`
+	Level              Level        `json:"level,omitempty"`
+	MatchedBy          string       `json:"matched_by,omitempty"` // the key in words
+	PatternID          string       `json:"pattern_id,omitempty"`
+	Seen               int          `json:"seen,omitempty"`        // journals under the key
+	Consistency        float64      `json:"consistency,omitempty"` // share booked the winning way (recency-weighted)
+	Party              *PartyMatch  `json:"party,omitempty"`
+	PartyCandidates    []PartyMatch `json:"party_candidates,omitempty"`
+	DocFormat          string       `json:"docformat"`
+	DocFormatsTried    []string     `json:"docformats_tried,omitempty"`
+	Booking            *ShapeView   `json:"booking,omitempty"`
+	AmountNotes        []string     `json:"amount_notes,omitempty"`
+	Warnings           []string     `json:"warnings,omitempty"`
+	Reason             string       `json:"reason,omitempty"`
+	Checks             []LevelCheck `json:"level_checks,omitempty"`
+	OtherWays          []OtherWay   `json:"other_ways,omitempty"`
+	RefsNote           string       `json:"refs_note"`
+	RefsTotal          int          `json:"refs_total"`
+	Refs               []RefJournal `json:"refs"`
+	TopAccounts        []mcpAccount `json:"top_accounts,omitempty"`
 }
 
 type partyPicked struct{ kind, code, tax string }
@@ -731,8 +732,31 @@ func shapeLinesText(sv *ShapeView) string {
 	return b.String()
 }
 
+func (s *Suggestion) verifyPostingChart(chart []Account) {
+	posting := make(map[string]string, len(chart))
+	for _, account := range chart {
+		if account.AllowsPosting() && account.Name != "" {
+			posting[account.Code] = account.Name
+		}
+	}
+	flagged := make(map[string]bool)
+	for i := range s.Booking.Lines {
+		line := &s.Booking.Lines[i]
+		if name := posting[line.AccountCode]; name != "" {
+			line.AccountName = name
+		} else if !flagged[line.AccountCode] {
+			flagged[line.AccountCode] = true
+			s.NeedsAccountReview = true
+			s.Warnings = append(s.Warnings, "บัญชี "+line.AccountCode+" ใช้ลงรายการไม่ได้ กรุณาตรวจผังบัญชีหรือแก้กฎของกิจการ")
+		}
+	}
+}
+
 func (s Suggestion) text() string {
 	var b strings.Builder
+	if s.NeedsAccountReview {
+		b.WriteString("ต้องตรวจบัญชีก่อนนำวิธีลงบัญชีด้านล่างไปใช้\n")
+	}
 	if s.BillType != "" {
 		label := map[string]string{"sale": "บิลขาย", "purchase": "บิลซื้อ", "unknown": "ยังแยกบิลซื้อหรือขายไม่ได้"}[s.BillType]
 		fmt.Fprintf(&b, "%s • %s\n", label, s.BillTypeReason)

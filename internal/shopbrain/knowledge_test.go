@@ -1,6 +1,7 @@
 package shopbrain
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,6 +62,22 @@ func TestKnowledgeBookingUsesBillDateAndPreservesEvidence(t *testing.T) {
 	got, err = b.suggestWithKnowledge(legacy, []KnowledgeItem{rule, remap}, now)
 	if err != nil || got.Source != "learned" || len(got.AppliedKnowledge) != 0 {
 		t.Fatalf("rule applied before effective date: %+v, %v", got, err)
+	}
+}
+
+func TestKnowledgeBookingRemapsExplicitRuleAndFlagsUnavailablePostingAccount(t *testing.T) {
+	m, journals, groups := fixture()
+	b := Build(m, journals, groups, 0, mechanicsOptions(day(10)))
+	in := mcpSuggestInput{TaxID: "0105500000001", TotalAmount: 107, DocDate: "2026-11-25"}
+	rule := KnowledgeItem{ID: "purchase-rule", Kind: "rule", Active: true, Data: KnowledgeData{PartyTaxID: in.TaxID, EffectiveDate: "2026-11-15", Lines: []KnowledgeLine{{AccountCode: "51212", Side: "D"}, {AccountCode: "11111", Side: "C"}}}}
+	remap := KnowledgeItem{ID: "replacement", Kind: "remap", Active: true, Data: KnowledgeData{FromAccount: "51212", ToAccount: "99999", EffectiveDate: "2026-11-25"}}
+	sg, err := b.suggestWithKnowledge(in, []KnowledgeItem{rule, remap}, day(30))
+	if err != nil || sg.Source != "shop_rule" || sg.Booking.Lines[0].AccountCode != "99999" || len(sg.AppliedKnowledge) != 2 || len(sg.Refs) == 0 {
+		t.Fatalf("expected the dated remap on the explicit rule with original references: %+v %v", sg, err)
+	}
+	sg.verifyPostingChart([]Account{{Code: "11111", Name: "เงินสด"}})
+	if !sg.NeedsAccountReview || !strings.Contains(sg.text(), "บัญชี 99999 ใช้ลงรายการไม่ได้") || len(sg.Refs) == 0 {
+		t.Fatalf("the answer should identify the missing posting account with references intact: %+v", sg)
 	}
 }
 

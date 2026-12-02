@@ -150,7 +150,7 @@ func main() {
 	// main API's /list-shop and only the shop's owner (role 2) gets through.
 	// See internal/shopbrain.
 	ownerVerifier := shopbrain.NewOwnerVerifier(configs.MAIN_API_URL)
-	brainHandlers := &shopbrain.Handlers{Svc: shopbrain.NewService(ownerVerifier), DraftModel: shopbrain.GeminiKnowledgeDraft}
+	brainHandlers := &shopbrain.Handlers{Svc: shopbrain.NewService(ownerVerifier), DraftModel: shopbrain.GeminiKnowledgeDraft, ReadPostingAccounts: shopbrain.LoadSelectedBookingAccounts}
 	if configs.BRAIN_MONGO_URI != "" {
 		store := shopbrain.NewMongoFeedback(configs.BRAIN_MONGO_URI, configs.BRAIN_MONGO_DB)
 		brainHandlers.Store, brainHandlers.Tokens, brainHandlers.Knowledge = store, store, store

@@ -274,7 +274,7 @@ func serveBrain(addr string) {
 		}
 		c.Next()
 	})
-	h := &shopbrain.Handlers{Svc: shopbrain.NewService(shopbrain.NewOwnerVerifier(configs.MAIN_API_URL))}
+	h := &shopbrain.Handlers{Svc: shopbrain.NewService(shopbrain.NewOwnerVerifier(configs.MAIN_API_URL)), ReadPostingAccounts: shopbrain.LoadSelectedBookingAccounts}
 	r.GET("/billscan/api/v1/shop-brain", h.GetShopBrain)
 	r.GET("/billscan/api/v1/shop-brain/export", h.ExportShopBrain)
 	log.Printf("serving shop-brain routes on %s (main API %s)", addr, configs.MAIN_API_URL)
