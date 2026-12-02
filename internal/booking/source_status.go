@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -21,10 +22,11 @@ type SourceStatus struct {
 }
 
 type DocumentStatus struct {
-	DocumentID    string `json:"document_id,omitempty"`
-	Number        string `json:"document_number,omitempty"`
-	Status        string `json:"status"`
-	SaveAttemptID string `json:"save_attempt_id,omitempty"`
+	DocumentID     string     `json:"document_id,omitempty"`
+	Number         string     `json:"document_number,omitempty"`
+	Status         string     `json:"status"`
+	SaveAttemptID  string     `json:"save_attempt_id,omitempty"`
+	AutoCheckUntil *time.Time `json:"auto_check_until,omitempty"`
 }
 
 type sourceStatusRequest struct {
@@ -162,6 +164,9 @@ func documentProgress(job Job, documentID string, draft Draft) DocumentStatus {
 	view := DocumentStatus{DocumentID: documentID, Number: draft.Number, Status: state}
 	if save := job.saveFor(documentID); save != nil {
 		view.Status, view.SaveAttemptID = save.State, save.ID
+		if save.State == SaveAwaiting {
+			view.AutoCheckUntil = save.AutoCheckUntil
+		}
 	}
 	return view
 }

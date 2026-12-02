@@ -76,6 +76,9 @@ func (h Handlers) reconcileScheduledSave(ctx context.Context, job Job, attempt S
 	if checkStart.Before(now) {
 		checkStart = now
 	}
+	if !checkStart.Before(attempt.StartedAt.Add(saveReconcileWindow)) {
+		return
+	}
 	result, err := h.Store.jobs.UpdateOne(check, filter, bson.M{"$set": bson.M{"save_attempts.$.reconcile_after": checkStart.Add(saveReconcileInterval)}})
 	if err == nil && result.MatchedCount == 1 {
 		// Canonical writes may still be settling. Automatically confirm exact

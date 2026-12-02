@@ -41,6 +41,7 @@ type SaveAttempt struct {
 	Actor            string         `bson:"actor" json:"actor"`
 	StartedAt        time.Time      `bson:"started_at" json:"started_at"`
 	ReconcileAfter   *time.Time     `bson:"reconcile_after,omitempty" json:"-"`
+	AutoCheckUntil   *time.Time     `bson:"auto_check_until,omitempty" json:"auto_check_until,omitempty"`
 	JournalID        string         `bson:"journal_id,omitempty" json:"journal_id,omitempty"`
 	JournalVersionAt *time.Time     `bson:"journal_version_at,omitempty" json:"journal_version_at,omitempty"`
 	TaxReview        []saveTaxCheck `bson:"tax_review,omitempty" json:"tax_review,omitempty"`
@@ -395,9 +396,10 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 	}
 	started := time.Now().UTC()
 	checkAfter := started.Add(saveReconcileInterval)
+	checkUntil := started.Add(saveReconcileWindow)
 	attempt, reserved, err := h.Store.reserveSave(ctx, job, draft, SaveAttempt{
 		ID: uuid.NewString(), DocumentID: documentID, DraftID: draft.ID, DraftVersion: draft.Version,
-		DocNo: req.Journal.DocNo, Proof: proof, ReferenceProof: referenceProof, State: SaveAwaiting, Actor: actor, StartedAt: started, ReconcileAfter: &checkAfter,
+		DocNo: req.Journal.DocNo, Proof: proof, ReferenceProof: referenceProof, State: SaveAwaiting, Actor: actor, StartedAt: started, ReconcileAfter: &checkAfter, AutoCheckUntil: &checkUntil,
 		TaxReview: taxChecks,
 	})
 	if err != nil {
@@ -493,7 +495,7 @@ func (h Handlers) checkLedgerSave(ctx context.Context, job Job, attempt SaveAtte
 	if err != nil {
 		return SaveAttempt{}, true, err
 	}
-	attempt.ReconcileAfter = nil
+	attempt.ReconcileAfter, attempt.AutoCheckUntil = nil, nil
 	checked, changed, err := h.Store.recordSaveCheck(ctx, job, attempt, reason, checkedBy, time.Now().UTC())
 	if err != nil {
 		return SaveAttempt{}, true, err

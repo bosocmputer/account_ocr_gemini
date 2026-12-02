@@ -226,6 +226,13 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if err := json.Unmarshal(again.Body.Bytes(), &attempt); again.Code != http.StatusOK || err != nil || attempt.ID == "" || attempt.State != SaveAwaiting {
 		t.Fatalf("durable attempt: %d %s %v", again.Code, again.Body, err)
 	}
+	if attempt.AutoCheckUntil == nil || !attempt.AutoCheckUntil.Equal(attempt.StartedAt.Add(saveReconcileWindow)) {
+		t.Fatalf("the reservation did not expose its automatic check window: %+v", attempt)
+	}
+	status, err := s.sourceStatuses(ctx, "shop-a", []string{job.Source.GroupID}, map[string]Source{job.Source.GroupID: job.Source})
+	if err != nil || len(status) != 1 || len(status[0].Documents) != 1 || status[0].Documents[0].AutoCheckUntil == nil || !status[0].Documents[0].AutoCheckUntil.Equal(*attempt.AutoCheckUntil) {
+		t.Fatalf("the source queue did not expose the same save window: %+v %v", status, err)
+	}
 	if checks := attempt.TaxReview; len(checks) != 1 || checks[0].Tax != "withholding" || checks[0].State != "different" ||
 		checks[0].Observed == nil || *checks[0].Observed != 0 || checks[0].Entered != 300 || attempt.Actor != "accountant" {
 		t.Fatalf("the verified reservation is missing the review evidence: %+v", attempt)
