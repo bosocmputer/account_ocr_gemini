@@ -276,6 +276,13 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	router = newRouter()
+	passive := `{"shopid":"shop-a","action":"check_posted_snapshot","save_attempt_id":"` + attempt.ID + `"}`
+	if early := requestBooking(router, "POST", path+"/actions", "shop-a", passive); early.Code != http.StatusAccepted || !strings.Contains(early.Body.String(), `"state":"awaiting_confirmation"`) {
+		t.Fatalf("automatic check should keep a partially visible journal pending: %d %s", early.Code, early.Body)
+	}
+	if jobAfter, err := s.Get(ctx, "shop-a", job.ID); err != nil || jobAfter.saveFor(draft.DocumentID).State != SaveAwaiting || jobAfter.saveFor(draft.DocumentID).ReconcileAfter == nil || refreshes != 0 {
+		t.Fatalf("automatic check disabled the background follow-up: %+v %v", jobAfter, err)
+	}
 	mismatch := requestBooking(router, "POST", path+"/confirmations", "shop-a", confirmation)
 	if mismatch.Code != http.StatusConflict || !strings.Contains(mismatch.Body.String(), "ledger_mismatch") {
 		t.Fatalf("mismatching VAT was confirmed: %d %s", mismatch.Code, mismatch.Body)
@@ -315,7 +322,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"exdocrefdate": at.Add(time.Hour)}}); err != nil {
 		t.Fatal(err)
 	}
-	final := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile)
+	final := requestBooking(router, "POST", path+"/actions", "shop-a", passive)
 	var confirmed SaveAttempt
 	if err := json.Unmarshal(final.Body.Bytes(), &confirmed); final.Code != http.StatusOK || err != nil ||
 		confirmed.State != SaveConfirmed || confirmed.JournalID != journal.ID || confirmed.ID != attempt.ID {

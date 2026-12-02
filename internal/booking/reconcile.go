@@ -319,8 +319,8 @@ func (h Handlers) documentAction(c *gin.Context) {
 	switch {
 	case h.Ledger != nil && req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "" && req.ConfirmedDate == "":
 		h.beginSave(c, req)
-	case h.Ledger != nil && req.Action == "request_reconciliation" && req.Journal == nil && identifier.MatchString(req.SaveAttemptID) && req.ConfirmedDate == "":
-		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "")
+	case h.Ledger != nil && (req.Action == "request_reconciliation" || req.Action == "check_posted_snapshot") && req.Journal == nil && identifier.MatchString(req.SaveAttemptID) && req.ConfirmedDate == "":
+		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "", req.Action == "request_reconciliation")
 	case req.Action == "recalculate_draft" && req.Journal == nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
 		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion, req.ConfirmedDate)
 	default:
@@ -428,10 +428,10 @@ func (h Handlers) confirmation(c *gin.Context) {
 		writeError(c, ErrInput)
 		return
 	}
-	h.reconcileSave(c, req.ShopID, req.SaveAttemptID, req.JournalID)
+	h.reconcileSave(c, req.ShopID, req.SaveAttemptID, req.JournalID, true)
 }
 
-func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID string) {
+func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID string, recordMismatch bool) {
 	ctx := c.Request.Context()
 	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
 	if err != nil {
@@ -451,12 +451,12 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 		c.JSON(http.StatusOK, attempt)
 		return
 	}
-	checked, found, err := h.checkLedgerSave(ctx, job, *attempt, journalID, true, func() (string, error) { return h.actor(c) })
+	checked, found, err := h.checkLedgerSave(ctx, job, *attempt, journalID, recordMismatch, func() (string, error) { return h.actor(c) })
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	if !found {
+	if !found || checked.State == SaveAwaiting {
 		c.JSON(http.StatusAccepted, checked)
 		return
 	}
