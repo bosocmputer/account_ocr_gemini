@@ -26,11 +26,12 @@ const (
 var ErrMoreDrafts = errors.New("booking has more grouped drafts to generate")
 
 type TaxReview struct {
-	State         string `bson:"state" json:"state"`
-	AmountSatang  *int64 `bson:"amount_satang,omitempty" json:"amount_satang,omitempty"`
-	BaseSatang    *int64 `bson:"base_satang,omitempty" json:"base_satang,omitempty"`
-	ExemptSatang  *int64 `bson:"exempt_satang,omitempty" json:"exempt_satang,omitempty"`
-	MultipleRates bool   `bson:"multiple_rates,omitempty" json:"multiple_rates,omitempty"`
+	State             string `bson:"state" json:"state"`
+	AmountObservation string `bson:"amount_observation,omitempty" json:"amount_observation,omitempty"`
+	AmountSatang      *int64 `bson:"amount_satang,omitempty" json:"amount_satang,omitempty"`
+	BaseSatang        *int64 `bson:"base_satang,omitempty" json:"base_satang,omitempty"`
+	ExemptSatang      *int64 `bson:"exempt_satang,omitempty" json:"exempt_satang,omitempty"`
+	MultipleRates     bool   `bson:"multiple_rates,omitempty" json:"multiple_rates,omitempty"`
 }
 
 type SettlementReview struct {
@@ -207,7 +208,7 @@ func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shop
 	draft.DocumentDate, draft.PrintedDate = bill.Date, facts.printedDate
 	if facts.netPayable != nil || facts.retention != nil {
 		draft.Settlement = &SettlementReview{NetPayable: facts.netPayable, Retention: facts.retention}
-		if related == "" && !facts.mixed && !facts.unreadable && !facts.amountConflict {
+		if related == "" && !facts.mixed && !facts.unreadable && !facts.amountConflict && !facts.vatUnclear && !facts.withholdingUnclear {
 			if gross := facts.reconciledGross(bill); gross > 0 {
 				bill.TotalSatang, draft.Settlement.GrossCalculated = gross, true
 			}
@@ -218,9 +219,9 @@ func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shop
 	if vatBase == nil && observedSatang(facts.vatExempt) == 0 {
 		vatBase = bill.SubtotalSatang
 	}
-	draft.VAT = taxReview(bill.VATSatang, vatBase)
+	draft.VAT = taxReview(bill.VATSatang, vatBase, facts.vatUnclear)
 	draft.VAT.ExemptSatang = facts.vatExempt
-	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase)
+	draft.WHT = taxReview(bill.WHTSatang, facts.whtBase, facts.withholdingUnclear)
 	draft.WHT.MultipleRates = facts.whtMultiple
 	if facts.whtMultiple {
 		draft.WHT.State = DraftInformation
@@ -403,16 +404,21 @@ func observedSatang(amount *int64) int64 {
 	return *amount
 }
 
-func taxReview(amount, base *int64) TaxReview {
-	review := TaxReview{State: DraftInformation, AmountSatang: amount, BaseSatang: base}
-	if amount != nil && *amount == 0 {
-		review.State = TaxNotApplicable
+func taxReview(amount, base *int64, unclear bool) TaxReview {
+	review := TaxReview{State: DraftInformation, AmountObservation: ObservationMissing, AmountSatang: amount, BaseSatang: base}
+	if unclear {
+		review.AmountObservation = ObservationUnclear
+	} else if amount != nil {
+		review.AmountObservation = ObservationFound
+		if *amount == 0 {
+			review.State = TaxNotApplicable
+		}
 	}
 	return review
 }
 
 func taxMatches(tax TaxReview, rate float64) bool {
-	if !(rate > 0 && rate <= 100) || tax.BaseSatang == nil || tax.AmountSatang == nil ||
+	if tax.AmountObservation == ObservationUnclear || !(rate > 0 && rate <= 100) || tax.BaseSatang == nil || tax.AmountSatang == nil ||
 		*tax.AmountSatang <= 0 || *tax.BaseSatang <= 0 {
 		return false
 	}

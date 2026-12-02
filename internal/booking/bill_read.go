@@ -14,6 +14,7 @@ import (
 type billRead struct {
 	mixed, unreadable, amountConflict bool
 	totalReported, whtMultiple        bool
+	vatUnclear, withholdingUnclear    bool
 	whtBase, vatBase, vatExempt       *int64
 	netPayable, retention             *int64
 	adjustment                        AdjustmentEvidence
@@ -34,6 +35,7 @@ func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.Book
 func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedPage, error)) (shopbrain.BookingBill, billRead, error) {
 	values := map[string]string{}
 	amounts := map[string]*int64{}
+	ambiguousAmounts := map[string]bool{}
 	parts := []string{}
 	facts := billRead{unreadable: pageCount == 0}
 	for index := 0; index < pageCount; index++ {
@@ -84,6 +86,9 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 		for _, name := range []string{"total", "vat", "withholding", "subtotal", "withholding_base",
 			"vat_taxable_base", "vat_exempt_base", "net_payable", "retention"} {
 			field := page.Fields[name]
+			if field.State == ObservationUnclear {
+				ambiguousAmounts[name] = true
+			}
 			if field.State != ObservationFound {
 				continue
 			}
@@ -91,6 +96,7 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 			n, ok := parseObservedAmount(name, field.Text)
 			if old := amounts[name]; !ok || (old != nil && *old != n) {
 				facts.amountConflict = true
+				ambiguousAmounts[name] = true
 			} else {
 				amounts[name] = &n
 			}
@@ -111,6 +117,7 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 		bill.TotalSatang = *amount
 	}
 	facts.whtBase = amounts["withholding_base"]
+	facts.vatUnclear, facts.withholdingUnclear = ambiguousAmounts["vat"], ambiguousAmounts["withholding"]
 	if facts.whtMultiple {
 		facts.whtBase = nil
 	}

@@ -339,6 +339,59 @@ func TestDraftRequestsOriginalJournalForDocumentsThatAdjustAnEarlierEntry(t *tes
 	}
 }
 
+func TestDraftDistinguishesZeroMissingAndUnclearTaxAmounts(t *testing.T) {
+	svc := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		return shopbrain.BookingAdvice{
+			Source: shopbrain.BookingRule, VAT: &shopbrain.VatInfo{VatRate: 7}, WHT: &shopbrain.WhtInfo{TaxRate: 3},
+			Lines: []shopbrain.BookingLine{{Code: "500", Side: "D", AmountSatang: 10700}, {Code: "200", Side: "C", AmountSatang: 10700}},
+		}, nil
+	}}
+	for _, test := range []struct {
+		name, field, base, printed, state, observation string
+		secondUnclear                                  bool
+	}{
+		{"printed VAT", "vat", "vat_taxable_base", "700.00", DraftReady, ObservationFound, false},
+		{"blurry VAT on another page", "vat", "vat_taxable_base", "700.00", DraftInformation, ObservationUnclear, true},
+		{"blurry withholding on another page", "withholding", "withholding_base", "300.00", DraftInformation, ObservationUnclear, true},
+		{"missing VAT", "vat", "", "", DraftInformation, ObservationMissing, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pages := []ExtractedPage{fixtureExtractedPage(), fixtureExtractedPage()}
+			for i := range pages {
+				pages[i].Fields["total"] = Observed{State: ObservationFound, Text: "10,700.00"}
+				pages[i].Fields["withholding"] = Observed{State: ObservationFound, Text: "0.00"}
+			}
+			if test.printed != "" {
+				pages[0].Fields[test.field] = Observed{State: ObservationFound, Text: test.printed}
+				pages[0].Fields[test.base] = Observed{State: ObservationFound, Text: "10,000.00"}
+				delete(pages[1].Fields, test.field)
+			}
+			if test.secondUnclear {
+				pages[1].Fields[test.field] = Observed{State: ObservationUnclear}
+			}
+			bill, facts, err := readBillFromPages("bill", len(pages), func(i int) (ExtractedPage, error) { return pages[i], nil })
+			var draft Draft
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.draftFromBill(context.Background(), &draft, bill, facts); err != nil {
+				t.Fatal(err)
+			}
+			actual := draft.VAT
+			if test.field == "withholding" {
+				actual = draft.WHT
+			}
+			if actual.State != test.state || actual.AmountObservation != test.observation {
+				t.Fatalf("got tax evidence %+v, want %s/%s", actual, test.state, test.observation)
+			}
+		})
+	}
+	zero := int64(0)
+	if review := taxReview(&zero, nil, false); review.State != TaxNotApplicable || review.AmountObservation != ObservationFound {
+		t.Fatalf("explicit zero cannot be treated as absent or unreadable: %+v", review)
+	}
+}
+
 func TestDraftAsksWhichTotalToBookWhenObservedAmountsDisagree(t *testing.T) {
 	d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 		t.Fatal("amount mismatch reached the booking decision")
