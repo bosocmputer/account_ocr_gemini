@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ func TestBookingSourceStatusesDistinguishIntakeAndActualDraftState(t *testing.T)
 	changed := queued.Source
 	changed.Version = strings.Repeat("f", 64)
 	router := gin.New()
-	Handlers{Store: store, Authorize: func(_ context.Context, token, shop string) error {
+	Handlers{Store: store, ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil }, Authorize: func(_ context.Context, token, shop string) error {
 		if token != shop {
 			return ErrForbidden
 		}
@@ -78,6 +79,25 @@ func TestBookingSourceStatusesDistinguishIntakeAndActualDraftState(t *testing.T)
 	controls = nil
 	if err := json.Unmarshal(inFlight.Body.Bytes(), &controls); inFlight.Code != http.StatusOK || err != nil || len(controls) != 4 || controls[2].UnstartedReadRevision != 0 {
 		t.Fatalf("running work exposed the unused-queue control: %d %s, %v", inFlight.Code, inFlight.Body, err)
+	}
+	cancelPath := "/jobs/" + queued.ID + "/actions"
+	cancelRequest := fmt.Sprintf(`{"shopid":"shop-a","action":"cancel","expected_revision":%d}`, queued.Revision)
+	if rec := requestBooking(router, "POST", cancelPath, "shop-a", cancelRequest); rec.Code != http.StatusConflict {
+		t.Fatalf("the unread snapshot should not cancel work that started: %d %s", rec.Code, rec.Body)
+	}
+	if job, err := store.Get(ctx, "shop-a", queued.ID); err != nil || job.Status != StatusRunning {
+		t.Fatalf("stale cancellation affected the active read: %s %v", job.Status, err)
+	}
+	unread, err := store.Submit(ctx, Source{ShopID: "shop-a", GroupID: "new", Version: fixtureVersion}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelRequest = fmt.Sprintf(`{"shopid":"shop-a","action":"cancel","expected_revision":%d}`, unread.Revision)
+	if rec := requestBooking(router, "POST", "/jobs/"+unread.ID+"/actions", "shop-a", cancelRequest); rec.Code != http.StatusOK {
+		t.Fatalf("the unread job should cancel: %d %s", rec.Code, rec.Body)
+	}
+	if job, err := store.Get(ctx, "shop-a", unread.ID); err != nil || job.Status != StatusCancelled || job.Attempt != 0 {
+		t.Fatalf("unused job was not cancelled before OCR: %s %v", job.Status, err)
 	}
 	if rec := requestBooking(router, "POST", "/jobs/status", "shop-b", request); rec.Code != http.StatusForbidden {
 		t.Fatalf("foreign caller received state: %d %s", rec.Code, rec.Body)
