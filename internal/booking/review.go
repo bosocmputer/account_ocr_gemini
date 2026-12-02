@@ -39,16 +39,21 @@ type reviewLine struct {
 	AmountSatang int64  `json:"amount_satang"`
 }
 
-func validateReviewLines(lines []reviewLine, chart []shopbrain.Account) ([]shopbrain.BookingLine, error) {
-	if len(lines) < 2 || len(lines) > maxReviewLines {
-		return nil, ErrReviewLines
-	}
+func postingAccountNames(chart []shopbrain.Account) map[string]string {
 	accounts := make(map[string]string, len(chart))
 	for _, account := range chart {
 		if account.AllowsPosting() && account.Name != "" {
 			accounts[account.Code] = account.Name
 		}
 	}
+	return accounts
+}
+
+func validateReviewLines(lines []reviewLine, chart []shopbrain.Account) ([]shopbrain.BookingLine, error) {
+	if len(lines) < 2 || len(lines) > maxReviewLines {
+		return nil, ErrReviewLines
+	}
+	accounts := postingAccountNames(chart)
 	result := make([]shopbrain.BookingLine, 0, len(lines))
 	totals := map[string]int64{"D": 0, "C": 0}
 	for _, line := range lines {

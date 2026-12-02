@@ -174,6 +174,9 @@ func runBookingEvaluation(path, capturePath string, pageLimit, proposalLimit int
 		Extract: gemini.Extract,
 		Drafts: booking.DraftService{
 			Fallback: gemini.ProposeBooking,
+			LoadSelectedAccounts: func(_ context.Context, shopID string, _ []string) ([]shopbrain.Account, error) {
+				return brains[shopID].Master.Accounts, nil
+			},
 			Advise: func(_ context.Context, shopID string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 				return brains[shopID].AdviseBooking(bill, nil), nil
 			},

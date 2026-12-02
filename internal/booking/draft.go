@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
@@ -72,10 +73,11 @@ type Draft struct {
 }
 
 type DraftService struct {
-	Store        *Store
-	Advise       func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error)
-	LoadAccounts func(context.Context, string) ([]shopbrain.Account, error)
-	Fallback     func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error)
+	Store                *Store
+	Advise               func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error)
+	LoadAccounts         func(context.Context, string) ([]shopbrain.Account, error)
+	LoadSelectedAccounts func(context.Context, string, []string) ([]shopbrain.Account, error)
+	Fallback             func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error)
 }
 
 func (s *Store) draftsCollection() *mongo.Collection {
@@ -292,6 +294,13 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		}
 		applyFallback(&advice, lines, bill.TotalSatang)
 	}
+	var invalidAccounts []string
+	if s.LoadSelectedAccounts != nil && len(advice.Lines) > 0 && (advice.Source == shopbrain.BookingRule || advice.Source == shopbrain.BookingHistory) {
+		invalidAccounts, err = s.checkAdvisedPostingAccounts(ctx, draft.Source.ShopID, advice.Lines)
+		if err != nil {
+			return &ProcessingError{Code: "posting_chart_unavailable", Retryable: true}
+		}
+	}
 	draft.Advice = advice
 	switch {
 	case advice.Source == shopbrain.BookingMissing || advice.Source == shopbrain.BookingConflict:
@@ -302,6 +311,9 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	case advice.Source == shopbrain.BookingNoHistory:
 		draft.State, draft.Reason = DraftManual, "no_valid_proposal"
 		draft.Advice.Question = "กรุณาเลือกบัญชีเดบิตและเครดิตสำหรับบิลนี้จากผังบัญชีของกิจการ"
+	case len(invalidAccounts) > 0:
+		draft.State, draft.Reason = DraftInformation, "posting_account_needs_review"
+		draft.Advice.Question = "บัญชี " + strings.Join(invalidAccounts, ", ") + " ใช้ลงรายการไม่ได้ กรุณาตรวจผังบัญชีหรือแก้ร่างก่อนบันทึก"
 	case !balancedLines(advice.Lines, bill.TotalSatang):
 		draft.State, draft.Reason = DraftInformation, "journal_amounts_need_review"
 	default:
@@ -320,6 +332,27 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		draft.WHT.State = DraftInformation
 	}
 	return nil
+}
+
+func (s DraftService) checkAdvisedPostingAccounts(ctx context.Context, shopID string, lines []shopbrain.BookingLine) ([]string, error) {
+	codes := make([]string, 0, len(lines))
+	for _, line := range lines {
+		codes = append(codes, line.Code)
+	}
+	chart, err := s.LoadSelectedAccounts(ctx, shopID, codes)
+	if err != nil {
+		return nil, err
+	}
+	posting := postingAccountNames(chart)
+	var invalid []string
+	for i := range lines {
+		if name := posting[lines[i].Code]; name != "" {
+			lines[i].Name = name
+		} else if !slices.Contains(invalid, lines[i].Code) {
+			invalid = append(invalid, lines[i].Code)
+		}
+	}
+	return invalid, nil
 }
 
 func localBillCurrency(currency string) bool {

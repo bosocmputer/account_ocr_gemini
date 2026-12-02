@@ -299,11 +299,10 @@ func (b *Brain) bookingLines(rule KnowledgeData, bill BookingBill) []BookingLine
 	knownVAT, knownWHT := false, false
 	handed, weighted := map[string]int{}, map[string]int{}
 	for _, l := range rule.Lines {
-		account, ok := b.chart[l.AccountCode]
-		if !ok || (l.Side != "D" && l.Side != "C") {
+		if l.Side != "D" && l.Side != "C" {
 			return nil
 		}
-		lines = append(lines, BookingLine{Code: l.AccountCode, Name: account.Name, Side: l.Side})
+		lines = append(lines, BookingLine{Code: l.AccountCode, Name: b.chart[l.AccountCode].Name, Side: l.Side})
 		knownVAT = knownVAT || l.Basis == "vat"
 		knownWHT = knownWHT || l.Basis == "wht"
 		if l.Basis != "vat" && l.Basis != "wht" {
@@ -342,12 +341,8 @@ func (b *Brain) remapBooking(advice *BookingAdvice, items []KnowledgeItem) {
 		if remap == nil {
 			continue
 		}
-		account, ok := b.chart[remap.Data.ToAccount]
-		if !ok {
-			advice.Warnings = append(advice.Warnings, "บัญชีปลายทางของกฎเปลี่ยนผังไม่อยู่ในผังของกิจการ")
-			continue
-		}
-		advice.Lines[i].Code, advice.Lines[i].Name = account.Code, account.Name
+		to := remap.Data.ToAccount
+		advice.Lines[i].Code, advice.Lines[i].Name = to, b.chart[to].Name
 		if !applied[remap.ID] {
 			advice.Rules = append(advice.Rules, bookingRuleRef(*remap))
 			applied[remap.ID] = true

@@ -283,6 +283,48 @@ func TestBookingFallbackRereadsCurrentShopPostingAccounts(t *testing.T) {
 	}
 }
 
+func TestDraftChecksHistoricalAccountsAgainstCurrentPostingChart(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		accounts    []shopbrain.Account
+	}{
+		{"replacement can post", DraftReady, []shopbrain.Account{{Code: "replacement", Name: "ค่าใช้จ่ายใหม่"}}},
+		{"replacement deleted", DraftInformation, nil},
+		{"replacement is a header", DraftInformation, []shopbrain.Account{{Code: "replacement", Name: "หัวหมวด", ConsolidateAccountCode: "replacement"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := DraftService{
+				Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+					return shopbrain.BookingAdvice{Source: shopbrain.BookingHistory,
+						Lines: []shopbrain.BookingLine{{Code: "replacement", Side: "D", AmountSatang: 10700}, {Code: "cash", Side: "C", AmountSatang: 10700}},
+						Refs:  []shopbrain.BookingReference{{ID: "prior-journal"}},
+					}, nil
+				},
+				LoadSelectedAccounts: func(_ context.Context, shopID string, accounts []string) ([]shopbrain.Account, error) {
+					if shopID != "shop-a" || len(accounts) != 2 || accounts[0] != "replacement" || accounts[1] != "cash" {
+						t.Fatalf("wrong posting chart scope: %s %v", shopID, accounts)
+					}
+					return append([]shopbrain.Account{{Code: "cash", Name: "เงินสด"}}, tc.accounts...), nil
+				},
+				Fallback: func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+					t.Fatal("an account problem in known history must not start a Gemini fallback")
+					return nil, nil
+				},
+			}
+			draft := Draft{Source: Source{ShopID: "shop-a"}}
+			if err := d.decide(context.Background(), &draft, shopbrain.BookingBill{TotalSatang: 10700}, billRead{}); err != nil || draft.State != tc.state || len(draft.Advice.Refs) != 1 {
+				t.Fatalf("unexpected draft: %+v %v", draft, err)
+			}
+			if tc.state == DraftReady && draft.Advice.Lines[0].Name != "ค่าใช้จ่ายใหม่" {
+				t.Fatalf("expected current posting name: %+v", draft.Advice.Lines)
+			}
+			if tc.state == DraftInformation && (draft.Reason != "posting_account_needs_review" || !strings.Contains(draft.Advice.Question, "replacement")) {
+				t.Fatalf("missing account details for accountant: %+v", draft)
+			}
+		})
+	}
+}
+
 func TestDraftRequestsOriginalJournalForDocumentsThatAdjustAnEarlierEntry(t *testing.T) {
 	for _, kind := range []string{"ใบลดหนี้", "ใบเพิ่มหนี้", "หนังสือรับรองการหักภาษี ณ ที่จ่าย", "50ทวิ", "หลักฐานการโอนเงิน", "หลักฐานชำระเงิน", "Proof of Payment"} {
 		d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {

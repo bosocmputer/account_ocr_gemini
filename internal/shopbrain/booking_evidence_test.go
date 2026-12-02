@@ -54,6 +54,25 @@ func TestBookingAdviceUsesComparableHistoryAndDatedRemap(t *testing.T) {
 	}
 }
 
+func TestBookingAdviceAppliesRemapAfterTheLegacyAccountIsRemoved(t *testing.T) {
+	m, journals, images := fixture()
+	m.Accounts = append(m.Accounts[:2], m.Accounts[3:]...)
+	b := Build(m, journals, images, 0, mechanicsOptions(day(10)))
+	bill := bookingBillFixture()
+	remap := KnowledgeItem{ID: "replacement", Kind: "remap", Active: true, Revision: 4, Data: KnowledgeData{
+		EffectiveDate: "2026-01-11", FromAccount: "51212", ToAccount: "99999",
+	}}
+	got := b.AdviseBooking(bill, []KnowledgeItem{remap})
+	if got.Source != BookingHistory || !hasBookingAccount(got.Lines, "99999", 10000) || len(got.Refs) == 0 || len(got.Rules) != 1 || got.Rules[0].Revision != 4 {
+		t.Fatalf("the historical account must be remapped after removal: %+v", got)
+	}
+	remap.Data.ToAccount = "new-account-not-in-snapshot"
+	got = b.AdviseBooking(bill, []KnowledgeItem{remap})
+	if !hasBookingAccount(got.Lines, remap.Data.ToAccount, 10000) || hasBookingAccount(got.Lines, "51212", 10000) {
+		t.Fatalf("preserve the dated destination code for verification against the current chart: %+v", got)
+	}
+}
+
 func TestBookingAdviceReturnsBothWaysWhenPaymentHistoryConflicts(t *testing.T) {
 	m, journals, images := fixture()
 	m.Accounts = append(m.Accounts, Account{Code: "21000", Name: "เจ้าหนี้การค้า"})

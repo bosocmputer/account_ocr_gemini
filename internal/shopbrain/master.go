@@ -61,8 +61,18 @@ func shopFilter(shopID string) bson.M {
 }
 
 func LoadBookingAccounts(ctx context.Context, shopID string) ([]Account, error) {
+	return loadBookingAccounts(ctx, shopFilter(shopID))
+}
+
+func LoadSelectedBookingAccounts(ctx context.Context, shopID string, codes []string) ([]Account, error) {
+	filter := shopFilter(shopID)
+	filter["accountcode"] = bson.M{"$in": codes}
+	return loadBookingAccounts(ctx, filter)
+}
+
+func loadBookingAccounts(ctx context.Context, filter bson.M) ([]Account, error) {
 	var accounts []Account
-	_, err := findAll(ctx, "chartofaccounts", shopFilter(shopID),
+	_, err := findAll(ctx, "chartofaccounts", filter,
 		proj("accountcode", "accountname", "consolidateaccountcode", "ismainaccount"), &accounts)
 	return accounts, err
 }
