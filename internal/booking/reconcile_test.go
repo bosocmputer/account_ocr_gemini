@@ -13,6 +13,31 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
+func TestDraftOnlyPilotRejectsNewSaveReservations(t *testing.T) {
+	h := Handlers{
+		Store: &Store{},
+		Authorize: func(context.Context, string, string) error {
+			return nil
+		},
+		ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil },
+		Ledger: func(context.Context, string, string) ([]LedgerJournal, error) {
+			t.Fatal("draft-only mode looked up a journal while reserving a save")
+			return nil, nil
+		},
+		DisablePosting: true,
+	}
+	router := gin.New()
+	h.Register(router.Group("/billscan/api/v1/booking"))
+	body := `{"shopid":"shop-a","action":"begin_save","expected_version":1,"journal":{}}`
+	path := "/jobs/job-a/documents/doc-a/actions"
+	if r := requestBooking(router, http.MethodPost, path, "accountant", body); r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "booking_post_disabled") {
+		t.Fatalf("draft-only pilot accepted a save reservation: %d %s", r.Code, r.Body)
+	}
+	if r := requestBooking(router, http.MethodPost, path, "", body); r.Code != http.StatusUnauthorized {
+		t.Fatalf("the posting switch bypassed authorization: %d %s", r.Code, r.Body)
+	}
+}
+
 func TestJournalProofPreservesReservationsWhenLegacyWithholdingTotalMatches(t *testing.T) {
 	journal := LedgerJournal{
 		DocNo: "PV001", BookCode: "PV", DocDate: time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC),
@@ -155,10 +180,11 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	}
 	ledger := s.jobs.Database().Collection("fixture_canonical_journals")
 	refreshes := 0
-	newRouter := func() *gin.Engine {
+	newRouter := func(disablePosting bool) *gin.Engine {
 		router := gin.New()
 		Handlers{
-			Store: NewStore(s.jobs.Database()),
+			Store:          NewStore(s.jobs.Database()),
+			DisablePosting: disablePosting,
 			Authorize: func(_ context.Context, token, shop string) error {
 				if token != shop {
 					return ErrForbidden
@@ -183,7 +209,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		}.Register(router.Group("/billscan/api/v1/booking"))
 		return router
 	}
-	router := newRouter()
+	router := newRouter(false)
 	prefix := "/jobs/" + job.ID
 	var draft Draft
 	rec := requestBooking(router, "GET", prefix+"/draft?shopid=shop-a", "shop-a", "")
@@ -237,7 +263,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		checks[0].Observed == nil || *checks[0].Observed != 0 || checks[0].Entered != 300 || attempt.Actor != "accountant" {
 		t.Fatalf("the verified reservation is missing the review evidence: %+v", attempt)
 	}
-	if retry := requestBooking(newRouter(), "POST", path+"/actions", "shop-a", makeRequest(1, journal, false)); retry.Code != http.StatusOK {
+	if retry := requestBooking(newRouter(false), "POST", path+"/actions", "shop-a", makeRequest(1, journal, false)); retry.Code != http.StatusOK {
 		t.Fatalf("existing reservation must be resumable without asking for new acknowledgement: %d %s", retry.Code, retry.Body)
 	}
 	if rec := requestBooking(router, "PATCH", path+"/draft", "shop-a", `{"shopid":"shop-a","expected_version":1,"lines":[]}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "save_locked") {
@@ -275,7 +301,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if _, err := ledger.InsertOne(ctx, row); err != nil {
 		t.Fatal(err)
 	}
-	router = newRouter()
+	router = newRouter(true)
 	passive := `{"shopid":"shop-a","action":"check_posted_snapshot","save_attempt_id":"` + attempt.ID + `"}`
 	if early := requestBooking(router, "POST", path+"/actions", "shop-a", passive); early.Code != http.StatusAccepted || !strings.Contains(early.Body.String(), `"state":"awaiting_confirmation"`) {
 		t.Fatalf("automatic check should keep a partially visible journal pending: %d %s", early.Code, early.Body)
@@ -346,8 +372,8 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if rec := requestBooking(router, "GET", search, "shop-b", ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-shop saved result: %d %s", rec.Code, rec.Body)
 	}
-	if rec := requestBooking(router, "POST", path+"/actions", "shop-a", request); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "confirmed") {
-		t.Fatalf("same save intent was reopened: %d %s", rec.Code, rec.Body)
+	if rec := requestBooking(router, "POST", path+"/actions", "shop-a", request); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "booking_post_disabled") {
+		t.Fatalf("read-only pilot did not reject a save intent: %d %s", rec.Code, rec.Body)
 	}
 	if rec := requestBooking(router, "POST", path+"/confirmations", "shop-a", confirmation); rec.Code != http.StatusOK || refreshes != 1 {
 		t.Fatalf("ledger verification did not invalidate exactly once: %d, %d", rec.Code, refreshes)

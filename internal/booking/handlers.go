@@ -39,6 +39,7 @@ type Handlers struct {
 	PaymentJournals     func(context.Context, string, string, string, string) ([]LedgerJournal, error)
 	AttachmentReader    *EvidenceReader
 	OnLedgerConfirmed   func(shopID string)
+	DisablePosting      bool
 }
 
 func (h Handlers) Register(routes *gin.RouterGroup) {
@@ -383,6 +384,8 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusUnauthorized, "unauthorized"
 	case errors.Is(err, ErrForbidden):
 		code, message = http.StatusForbidden, "forbidden"
+	case errors.Is(err, ErrPostingDisabled):
+		code, message = http.StatusForbidden, "booking_post_disabled"
 	case errors.Is(err, ErrNotFound):
 		code, message = http.StatusNotFound, "not_found"
 	case errors.Is(err, ErrSubmissionConflict):

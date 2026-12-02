@@ -23,6 +23,7 @@ const (
 )
 
 var (
+	ErrPostingDisabled   = errors.New("booking posting is disabled")
 	ErrLedgerMismatch    = errors.New("posted journal does not match the save intent")
 	ErrLedgerExists      = errors.New("journal number already in use")
 	ErrSaveLocked        = errors.New("booking save already reserved")
@@ -318,6 +319,10 @@ func (h Handlers) documentAction(c *gin.Context) {
 	}
 	switch {
 	case h.Ledger != nil && req.Action == "begin_save" && req.Journal != nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "" && req.ConfirmedDate == "":
+		if h.DisablePosting {
+			writeError(c, ErrPostingDisabled)
+			return
+		}
 		h.beginSave(c, req)
 	case h.Ledger != nil && (req.Action == "request_reconciliation" || req.Action == "check_posted_snapshot") && req.Journal == nil && identifier.MatchString(req.SaveAttemptID) && req.ConfirmedDate == "":
 		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "", req.Action == "request_reconciliation")
