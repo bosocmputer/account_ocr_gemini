@@ -277,7 +277,7 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	if err != nil {
 		return &ProcessingError{Code: "shop_knowledge_unavailable", Retryable: true}
 	}
-	if advice.Source == shopbrain.BookingNoHistory && len(advice.Candidates) > 0 && s.Fallback != nil {
+	if advice.Source == shopbrain.BookingNoHistory && len(advice.Candidates) >= 2 && s.Fallback != nil {
 		lines, err := s.Fallback(ctx, bill, advice)
 		if err != nil {
 			return err
@@ -288,8 +288,12 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	switch {
 	case advice.Source == shopbrain.BookingMissing || advice.Source == shopbrain.BookingConflict:
 		draft.State, draft.Reason = DraftInformation, advice.Source
+	case advice.Source == shopbrain.BookingNoHistory && len(advice.Candidates) < 2:
+		draft.State, draft.Reason = DraftInformation, "posting_accounts_missing"
+		draft.Advice.Question = "ผังบัญชียังมีบัญชีที่ลงรายการได้ไม่พอ กรุณาตรวจผังบัญชีของกิจการหรือบันทึกรายการด้วยตนเอง"
 	case advice.Source == shopbrain.BookingNoHistory:
 		draft.State, draft.Reason = DraftManual, "no_valid_proposal"
+		draft.Advice.Question = "กรุณาเลือกบัญชีเดบิตและเครดิตสำหรับบิลนี้จากผังบัญชีของกิจการ"
 	case !balancedLines(advice.Lines, bill.TotalSatang):
 		draft.State, draft.Reason = DraftInformation, "journal_amounts_need_review"
 	default:
@@ -384,12 +388,17 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 	for _, account := range advice.Candidates {
 		chart[account.Code] = account.Name
 	}
+	differentAccount := false
 	for i := range lines {
 		name, ok := chart[lines[i].Code]
 		if !ok {
 			return false
 		}
 		lines[i].Name = name
+		differentAccount = differentAccount || lines[i].Code != lines[0].Code
+	}
+	if !differentAccount {
+		return false
 	}
 	advice.Source, advice.Lines = DraftAI, lines
 	advice.Warnings = append(advice.Warnings, "ข้อเสนอจาก AI · ยังไม่มีรายการอ้างอิงของกิจการ")

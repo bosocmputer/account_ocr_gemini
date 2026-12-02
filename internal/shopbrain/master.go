@@ -217,7 +217,7 @@ func LoadMaster(ctx context.Context, shopID string) (MasterData, int, error) {
 	}
 
 	if err := add(findAll(ctx, "chartofaccounts", shopFilter(shopID),
-		proj("accountcode", "accountname", "accountcategory", "accountbalancetype", "financialstatements", "accountgroup", "accountlevel", "consolidateaccountcode"), &m.Accounts)); err != nil {
+		proj("accountcode", "accountname", "accountcategory", "accountbalancetype", "financialstatements", "accountgroup", "accountlevel", "consolidateaccountcode", "ismainaccount"), &m.Accounts)); err != nil {
 		return m, errs, err
 	}
 	sort.Slice(m.Accounts, func(i, j int) bool { return m.Accounts[i].Code < m.Accounts[j].Code })

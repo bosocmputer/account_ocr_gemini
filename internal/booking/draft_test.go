@@ -189,6 +189,7 @@ func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
 		{"other-shop", 10700, false},
 		{"200", 10701, false},
 		{"200", 10700, true},
+		{"500", 10700, false},
 	} {
 		result := *advice
 		valid := applyFallback(&result, []shopbrain.BookingLine{
@@ -201,6 +202,23 @@ func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
 		if test.valid && (result.Source != DraftAI || result.Lines[1].Name != "เจ้าหนี้") {
 			t.Fatalf("missing fallback label or authoritative account name: %+v", result)
 		}
+	}
+}
+
+func TestColdStartWithoutEnoughPostingAccountsExplainsWhatToAdd(t *testing.T) {
+	d := DraftService{
+		Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+			return shopbrain.BookingAdvice{Source: shopbrain.BookingNoHistory, Direction: "purchase", Candidates: []shopbrain.CodeName{{Code: "500", Name: "ค่าใช้จ่าย"}}}, nil
+		},
+		Fallback: func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+			t.Fatal("Gemini should not be called with a chart lacking posting accounts")
+			return nil, nil
+		},
+	}
+	var draft Draft
+	err := d.decide(context.Background(), &draft, shopbrain.BookingBill{TotalSatang: 10700}, billRead{})
+	if err != nil || draft.State != DraftInformation || draft.Reason != "posting_accounts_missing" || draft.Advice.Question == "" || len(draft.Advice.Refs) != 0 {
+		t.Fatalf("expected a specific request to complete the chart of accounts: %+v %v", draft, err)
 	}
 }
 

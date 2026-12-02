@@ -93,6 +93,22 @@ func TestBookingAdviceColdStartOffersChartOnlyAndRequiresBillDate(t *testing.T) 
 	}
 }
 
+func TestColdStartChartIncludesOnlyAccountsThatAllowPosting(t *testing.T) {
+	m, _, _ := fixture()
+	main, posting := true, false
+	m.Accounts = []Account{
+		{Code: "500000", Name: "ค่าใช้จ่าย", IsMain: &main},
+		{Code: "100000", Name: "เงินสด", ConsolidateAccountCode: "100000"},
+		{Code: "101000", Name: "เงินสดในมือ", ConsolidateAccountCode: "101000", IsMain: &posting},
+		{Code: "501000", Name: "ค่าขนส่ง", ConsolidateAccountCode: "500000"},
+	}
+	b := Build(m, nil, nil, 0, mechanicsOptions(day(10)))
+	got := b.AdviseBooking(bookingBillFixture(), nil)
+	if got.Source != BookingNoHistory || len(got.Candidates) != 2 || got.Candidates[0].Code != "101000" || got.Candidates[1].Code != "501000" || len(got.Refs) != 0 {
+		t.Fatalf("cold start should only offer historical and current posting accounts: %+v", got)
+	}
+}
+
 func TestBookingAdviceNeverInfersMissingTaxFromHistory(t *testing.T) {
 	bill := bookingBillFixture()
 	bill.VATSatang = nil

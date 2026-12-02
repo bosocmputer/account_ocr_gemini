@@ -384,7 +384,7 @@ func (b *Brain) bookingChartCandidates(bill BookingBill, direction string) []Cod
 	}
 	rows := make([]candidate, 0, len(b.Master.Accounts))
 	for _, a := range b.Master.Accounts {
-		if strings.TrimSpace(a.Code) == "" || strings.TrimSpace(a.Name) == "" {
+		if !a.AllowsPosting() || strings.TrimSpace(a.Code) == "" || strings.TrimSpace(a.Name) == "" {
 			continue
 		}
 		name, score := normalizeDescription(a.Name), 0
