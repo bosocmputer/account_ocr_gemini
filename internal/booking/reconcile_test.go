@@ -66,6 +66,75 @@ func TestBookingTaxChecksUseExactVatAndWithholdingTotals(t *testing.T) {
 	}
 }
 
+func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.T) {
+	s, ctx := testStore(t)
+	job := submitFixture(t, ctx, s, "shop-a", time.Now())
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	due := now.Add(-time.Second)
+	ledgerRow := LedgerJournal{ID: "journal-a", CreatedAt: now, DocNo: "PV001", BookCode: "PV", DocDate: now, DocumentRef: job.Source.GroupID}
+	proof, err := journalProof(ledgerRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := SaveAttempt{ID: "reservation", DocumentID: "doc-a", Proof: proof, State: SaveAwaiting, Actor: "accountant", DocNo: ledgerRow.DocNo,
+		StartedAt: now.Add(-time.Minute), ReconcileAfter: &due}
+	if _, err := s.jobs.UpdateOne(ctx, jobScope("shop-a", job.ID), bson.M{"$set": bson.M{"status": StatusCompleted, "stage": StageDraft, "save_attempts": []SaveAttempt{attempt}}}); err != nil {
+		t.Fatal(err)
+	}
+	reads, invalidations := 0, 0
+	var visibleJournal *LedgerJournal
+	h := Handlers{Store: NewStore(s.jobs.Database()), Ledger: func(_ context.Context, shop, number string) ([]LedgerJournal, error) {
+		reads++
+		if shop != "shop-a" || number != ledgerRow.DocNo {
+			t.Fatalf("read the wrong ledger scope: %s %s", shop, number)
+		}
+		if visibleJournal == nil {
+			return nil, nil
+		}
+		return []LedgerJournal{*visibleJournal}, nil
+	}, OnLedgerConfirmed: func(shop string) {
+		if shop != "shop-a" {
+			t.Fatalf("wrong invalidation scope: %q", shop)
+		}
+		invalidations++
+	}}
+	if err := h.reconcileDueSaves(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	partlyVisible := ledgerRow
+	partlyVisible.BookCode = "PENDING"
+	visibleJournal = &partlyVisible
+	if err := h.reconcileDueSaves(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || invalidations != 0 {
+		t.Fatalf("queue immediately repeated an inconclusive lookup: reads %d, invalidations %d", reads, invalidations)
+	}
+	if err := h.reconcileDueSaves(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	stillPending, err := s.Get(ctx, "shop-a", job.ID)
+	if err != nil || stillPending.saveFor(attempt.DocumentID).State != SaveAwaiting || invalidations != 0 {
+		t.Fatalf("partially visible journal should stay pending: %+v, %v", stillPending, err)
+	}
+	visibleJournal = &ledgerRow
+	if err := h.reconcileDueSaves(ctx, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.reconcileDueSaves(ctx, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.Get(ctx, "shop-a", job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := result.saveFor(attempt.DocumentID)
+	last := result.Events[len(result.Events)-1]
+	if got == nil || got.State != SaveConfirmed || got.JournalID != ledgerRow.ID || got.Actor != attempt.Actor || reads != 3 || invalidations != 1 || last.Reason != "save_confirmed" || last.Actor != "ระบบ" {
+		t.Fatalf("background verification did not preserve the reservation and audit trail: %+v, %+v, reads %d, invalidations %d", got, last, reads, invalidations)
+	}
+}
+
 func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	s, ctx := testStore(t)
 	job, evidenceID := bookingEvidenceFixture(t, s, ctx, "S-01")

@@ -99,7 +99,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		return shopbrain.LoadFromMongoWithApprovals(ctx, shopID, store.JournalApprovals)
 	}
 	ledger := booking.NewJournalReader(storage.GetMongoDB().Collection(storage.JournalsCollectionName))
-	booking.Handlers{
+	handlers := booking.Handlers{
 		Store: store, Resolve: catalog.Resolve,
 		ReviewActor: verifier.AuditUsername, ReviewAccounts: shopbrain.LoadBookingAccounts,
 		Ledger: ledger.FindByNumber, OriginalLedger: ledger.FindByID,
@@ -120,9 +120,15 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 				return err
 			}
 		},
-	}.Register(router.Group("/api/v1/booking"))
+	}
+	handlers.Register(router.Group("/api/v1/booking"))
 	worker := booking.NewWorker(store, bookingProcessor{EvidenceReader: reader, DraftService: drafts})
 	done := make(chan struct{})
+	reconciliationDone := make(chan struct{})
+	go func() {
+		defer close(reconciliationDone)
+		handlers.RunSaveReconciliation(ctx)
+	}()
 	go func() {
 		defer close(done)
 		worker.Run(ctx)
@@ -130,6 +136,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 	return func() {
 		stop()
 		<-done
+		<-reconciliationDone
 		_ = ocr.Close()
 		if providers != nil {
 			shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)

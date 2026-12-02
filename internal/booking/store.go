@@ -43,6 +43,7 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "status", Value: 1}, {Key: "lease_until", Value: 1}}},
 		{Keys: bson.D{{Key: "stage", Value: 1}, {Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}}},
 		{Keys: bson.D{{Key: "stage", Value: 1}, {Key: "status", Value: 1}, {Key: "lease_until", Value: 1}}},
+		{Keys: bson.D{{Key: "save_attempts.state", Value: 1}, {Key: "save_attempts.reconcile_after", Value: 1}}},
 	})
 	if err != nil {
 		return err

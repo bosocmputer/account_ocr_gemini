@@ -40,6 +40,7 @@ type SaveAttempt struct {
 	State            string         `bson:"state" json:"state"`
 	Actor            string         `bson:"actor" json:"actor"`
 	StartedAt        time.Time      `bson:"started_at" json:"started_at"`
+	ReconcileAfter   *time.Time     `bson:"reconcile_after,omitempty" json:"-"`
 	JournalID        string         `bson:"journal_id,omitempty" json:"journal_id,omitempty"`
 	JournalVersionAt *time.Time     `bson:"journal_version_at,omitempty" json:"journal_version_at,omitempty"`
 	TaxReview        []saveTaxCheck `bson:"tax_review,omitempty" json:"tax_review,omitempty"`
@@ -392,9 +393,11 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		writeError(c, err)
 		return
 	}
+	started := time.Now().UTC()
+	checkAfter := started.Add(saveReconcileInterval)
 	attempt, reserved, err := h.Store.reserveSave(ctx, job, draft, SaveAttempt{
 		ID: uuid.NewString(), DocumentID: documentID, DraftID: draft.ID, DraftVersion: draft.Version,
-		DocNo: req.Journal.DocNo, Proof: proof, ReferenceProof: referenceProof, State: SaveAwaiting, Actor: actor, StartedAt: time.Now().UTC(),
+		DocNo: req.Journal.DocNo, Proof: proof, ReferenceProof: referenceProof, State: SaveAwaiting, Actor: actor, StartedAt: started, ReconcileAfter: &checkAfter,
 		TaxReview: taxChecks,
 	})
 	if err != nil {
@@ -446,14 +449,27 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 		c.JSON(http.StatusOK, attempt)
 		return
 	}
-	journals, err := h.Ledger(ctx, shopID, attempt.DocNo)
+	checked, found, err := h.checkLedgerSave(ctx, job, *attempt, journalID, true, func() (string, error) { return h.actor(c) })
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	if len(journals) == 0 {
-		c.JSON(http.StatusAccepted, attempt)
+	if !found {
+		c.JSON(http.StatusAccepted, checked)
 		return
+	}
+	if checked.State == SaveReview {
+		writeError(c, ErrLedgerMismatch)
+		return
+	}
+	c.JSON(http.StatusOK, checked)
+}
+
+func (h Handlers) checkLedgerSave(ctx context.Context, job Job, attempt SaveAttempt, journalID string, recordMismatch bool, actor func() (string, error)) (SaveAttempt, bool, error) {
+	shopID := job.Source.ShopID
+	journals, err := h.Ledger(ctx, shopID, attempt.DocNo)
+	if err != nil || len(journals) == 0 {
+		return attempt, false, err
 	}
 	ledger := journals[0]
 	proof, err := journalProof(ledger)
@@ -461,6 +477,9 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 	if len(journals) != 1 || err != nil || !attempt.matchesProof(proof, journalReferenceProof(ledger)) || !identifier.MatchString(ledger.ID) ||
 		(journalID != "" && ledger.ID != journalID) ||
 		(ledger.CreatedAt.IsZero() && ledger.UpdatedAt.IsZero()) {
+		if !recordMismatch {
+			return attempt, true, nil
+		}
 		attempt.State, reason = SaveReview, "ledger_mismatch"
 	} else {
 		versionAt := ledger.UpdatedAt
@@ -470,24 +489,19 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 		versionAt = versionAt.UTC()
 		attempt.State, attempt.JournalID, attempt.JournalVersionAt = SaveConfirmed, ledger.ID, &versionAt
 	}
-	actor, err := h.actor(c)
+	checkedBy, err := actor()
 	if err != nil {
-		writeError(c, err)
-		return
+		return SaveAttempt{}, true, err
 	}
-	checked, changed, err := h.Store.recordSaveCheck(ctx, job, *attempt, reason, actor, time.Now().UTC())
+	attempt.ReconcileAfter = nil
+	checked, changed, err := h.Store.recordSaveCheck(ctx, job, attempt, reason, checkedBy, time.Now().UTC())
 	if err != nil {
-		writeError(c, err)
-		return
-	}
-	if checked.State == SaveReview {
-		writeError(c, ErrLedgerMismatch)
-		return
+		return SaveAttempt{}, true, err
 	}
 	if changed && checked.State == SaveConfirmed && h.OnLedgerConfirmed != nil {
 		h.OnLedgerConfirmed(shopID)
 	}
-	c.JSON(http.StatusOK, checked)
+	return checked, true, nil
 }
 
 func (h Handlers) actor(c *gin.Context) (string, error) {
