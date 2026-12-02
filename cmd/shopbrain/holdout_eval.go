@@ -97,12 +97,13 @@ const (
 )
 
 type holdoutResult struct {
-	Model    string                 `json:"model"`
-	Basis    string                 `json:"basis"`
-	PageCap  int                    `json:"page_cap"`
-	DraftCap int                    `json:"fallback_cap"`
-	Metrics  booking.HoldoutReport  `json:"metrics"`
-	Coverage *holdoutReviewCoverage `json:"review_coverage,omitempty"`
+	Model              string                 `json:"model"`
+	Basis              string                 `json:"basis"`
+	PageCap            int                    `json:"page_cap"`
+	DraftCap           int                    `json:"fallback_cap"`
+	Metrics            booking.HoldoutReport  `json:"metrics"`
+	Coverage           *holdoutReviewCoverage `json:"review_coverage,omitempty"`
+	GeminiCostEstimate *holdoutGeminiCost     `json:"gemini_cost_estimate,omitempty"`
 }
 
 func runBookingEvaluation(path, capturePath string, pageLimit, proposalLimit int) error {

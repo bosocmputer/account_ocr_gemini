@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -117,6 +118,46 @@ func TestHoldoutReplayMatchesLiveScoringIncludingFailedOCR(t *testing.T) {
 	}
 }
 
+func TestHoldoutGeminiCostIncludesThinkingAndCacheWithoutPricingMissingCalls(t *testing.T) {
+	rates, err := parseHoldoutGeminiRates("0.25,0.025,1.50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"1,2", "1,NaN,2", "1,0,-1", "1,0,Inf"} {
+		if _, err := parseHoldoutGeminiRates(invalid); err == nil {
+			t.Fatalf("invalid rates accepted: %q", invalid)
+		}
+	}
+	usage := &booking.HoldoutGeminiUsage{
+		OCR:      booking.HoldoutGeminiOperation{Calls: 1, CallsWithUsage: 1, InputTokens: 1000, CachedInputTokens: 200, OutputTokens: 100, TotalTokens: 1200},
+		Proposal: booking.HoldoutGeminiOperation{Calls: 1, CallsWithUsage: 1, InputTokens: 500, OutputTokens: 100, TotalTokens: 600},
+	}
+	result := holdoutResult{Coverage: &holdoutReviewCoverage{}, Metrics: booking.HoldoutReport{GeminiUsage: usage, VerifiedReadyDrafts: 2}}
+	cost := result.estimateGeminiCost(rates)
+	if !cost.Complete || math.Abs(cost.OCRUSD-0.000505) > 1e-12 || math.Abs(cost.ProposalUSD-0.000275) > 1e-12 ||
+		cost.USDPerVerifiedDraft == nil || math.Abs(*cost.USDPerVerifiedDraft-0.00039) > 1e-12 {
+		t.Fatalf("unexpected spend estimate: %+v", cost)
+	}
+	result.Coverage.UsageMissingDocuments = 1
+	if cost := result.estimateGeminiCost(rates); cost.Complete || cost.USDPerVerifiedDraft != nil || cost.KnownTotalUSD == 0 {
+		t.Fatalf("missing documents should not convert known costs into a complete estimate: %+v", cost)
+	}
+	result.Coverage.UsageMissingDocuments = 0
+	usage.OCR.Calls++
+	if cost := result.estimateGeminiCost(rates); cost.Complete || cost.USDPerVerifiedDraft != nil || cost.KnownTotalUSD == 0 {
+		t.Fatalf("missing calls should not convert known costs into a complete estimate: %+v", cost)
+	}
+	usage.OCR.Calls--
+	result.Metrics.VerifiedReadyDrafts = 0
+	if cost := result.estimateGeminiCost(rates); !cost.Complete || cost.USDPerVerifiedDraft != nil {
+		t.Fatalf("there is no cost per verified draft before review: %+v", cost)
+	}
+	result.Metrics.GeminiUsage = nil
+	if cost := result.estimateGeminiCost(rates); cost.Complete || cost.USDPerVerifiedDraft != nil || cost.CallsWithUsage != 0 {
+		t.Fatalf("legacy usage is unknown: %+v", cost)
+	}
+}
+
 func TestHoldoutReplayRecomputesReviewedCountsAndUsageFromCapturedCases(t *testing.T) {
 	approved, err := readEvaluationManifest(strings.NewReader(sample))
 	if err != nil {
@@ -147,7 +188,7 @@ func TestHoldoutReplayRecomputesReviewedCountsAndUsageFromCapturedCases(t *testi
 	}
 	capture.Outcomes[0].GeminiUsage = nil
 	result, err = capture.score(approved, false)
-	if err != nil || result.Metrics.VerifiedReadyDrafts != 1 || result.Metrics.GeminiUsage != nil {
+	if err != nil || result.Metrics.VerifiedReadyDrafts != 1 || result.Metrics.GeminiUsage != nil || result.Coverage.UsageMissingDocuments != 1 {
 		t.Fatalf("legacy capture should keep usage unknown: %+v, %v", result.Metrics, err)
 	}
 }

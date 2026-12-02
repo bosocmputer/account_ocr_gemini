@@ -39,6 +39,7 @@ func main() {
 	capture := flag.String("capture-holdout", "", "record live results in this new private JSON file; use with -evaluate-holdout and the original review manifest")
 	replay := flag.String("replay-holdout", "", "score this capture offline; use with -evaluate-holdout and the reviewed manifest")
 	partialReview := flag.Bool("holdout-partial-review", false, "allow offline replay to score a reviewed subset of the capture")
+	geminiRates := flag.String("holdout-gemini-usd-per-million", "", "optional offline price estimate: input,cached input,output USD per million tokens for the captured model and tier")
 	prepare := flag.String("prepare-holdout", "", "write private originals and review labels to a new directory without calling Gemini")
 	holdoutKind := flag.String("holdout-kind", "", "limit prepared originals to credit_note or debit_note")
 	pageLimit := flag.Int("holdout-pages", 0, "maximum original pages to prepare or Gemini OCR calls to make")
@@ -49,6 +50,17 @@ func main() {
 	flag.Parse()
 	if *partialReview && *replay == "" {
 		log.Fatal("-holdout-partial-review requires -replay-holdout")
+	}
+	var rates *holdoutGeminiRates
+	if *geminiRates != "" {
+		if *replay == "" {
+			log.Fatal("-holdout-gemini-usd-per-million requires -replay-holdout")
+		}
+		parsed, err := parseHoldoutGeminiRates(*geminiRates)
+		if err != nil {
+			log.Fatal(err)
+		}
+		rates = &parsed
 	}
 
 	if *holdoutKind != "" && (*prepare == "" || (*holdoutKind != holdoutCreditNote && *holdoutKind != holdoutDebitNote)) {
@@ -61,7 +73,7 @@ func main() {
 		if *capture != "" || *serve != "" || *shops != "" || *holdout != "" || *prepare != "" || *pageLimit != 0 || *proposalLimit != 0 {
 			log.Fatal("-replay-holdout uses the scope and budget already stored in the capture")
 		}
-		if err := replayHoldout(*evaluate, *replay, *partialReview); err != nil {
+		if err := replayHoldout(*evaluate, *replay, *partialReview, rates); err != nil {
 			log.Fatal(err)
 		}
 		return

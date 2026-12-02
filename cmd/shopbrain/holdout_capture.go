@@ -38,6 +38,7 @@ type holdoutReviewCoverage struct {
 	Reviewed                    int  `json:"reviewed_documents"`
 	Scored                      int  `json:"scored_documents"`
 	Partial                     bool `json:"partial"`
+	UsageMissingDocuments       int  `json:"gemini_usage_missing_documents,omitempty"`
 	RunUsageCoversEntireCapture bool `json:"legacy_run_usage_covers_entire_capture"`
 }
 
@@ -88,6 +89,9 @@ func (capture holdoutCapture) score(reviewed evaluationManifest, allowPartial bo
 			coverage.Reviewed++
 			if original.outcome.PageCount > 0 {
 				coverage.Scored++
+				if original.outcome.GeminiUsage == nil {
+					coverage.UsageMissingDocuments++
+				}
 			}
 		}
 	}
@@ -99,7 +103,7 @@ func (capture holdoutCapture) score(reviewed evaluationManifest, allowPartial bo
 	return result, nil
 }
 
-func replayHoldout(reviewedPath, capturePath string, allowPartial bool) error {
+func replayHoldout(reviewedPath, capturePath string, allowPartial bool, rates *holdoutGeminiRates) error {
 	reviewed, err := openEvaluationScope(reviewedPath, true)
 	if err != nil {
 		return err
@@ -120,6 +124,10 @@ func replayHoldout(reviewedPath, capturePath string, allowPartial bool) error {
 	result, err := capture.score(reviewed, allowPartial)
 	if err != nil {
 		return err
+	}
+	if rates != nil {
+		cost := result.estimateGeminiCost(*rates)
+		result.GeminiCostEstimate = &cost
 	}
 	return json.NewEncoder(os.Stdout).Encode(result)
 }
