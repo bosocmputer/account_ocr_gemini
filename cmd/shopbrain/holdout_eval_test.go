@@ -11,6 +11,41 @@ import (
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 )
 
+func TestHoldoutPartialReplayScoresOnlyApprovedDocuments(t *testing.T) {
+	approved, err := readEvaluationManifest(strings.NewReader(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := readEvaluationScope(strings.NewReader(sample), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := scope.Shops[0].Documents[0]
+	second := first
+	second.GroupID = "another-document"
+	scope.Shops[0].Documents = []evaluationDocument{second, first}
+	outcome := func(id string) booking.HoldoutObservation {
+		return booking.HoldoutObservation{ShopID: scope.Shops[0].ID, GroupID: id, PageCount: 1,
+			State: booking.DraftReady, Pages: approved.Shops[0].Documents[0].Label.Pages}
+	}
+	capture := holdoutCapture{Version: holdoutCaptureVersion, Scope: scope,
+		Result:   holdoutResult{Model: "fixture", Basis: holdoutBasis},
+		Outcomes: []booking.HoldoutObservation{outcome(second.GroupID), outcome(first.GroupID)},
+	}
+	if _, err := capture.score(approved, false); err == nil {
+		t.Fatal("strict replay accepted an incomplete review")
+	}
+	result, err := capture.score(approved, true)
+	if err != nil || result.Coverage == nil || result.Coverage.Reviewed != 1 || result.Coverage.Captured != 2 ||
+		result.Metrics.Shops[scope.Shops[0].ID].Cases != 1 {
+		t.Fatalf("partial results counted unreviewed documents: %+v, %v", result, err)
+	}
+	approved.Shops[0].Documents[0].FileSHA256 = []string{strings.Repeat("f", 64)}
+	if _, err := capture.score(approved, true); err == nil {
+		t.Fatal("partial replay accepted different original bytes")
+	}
+}
+
 const sample = `{"shops":[{"shop_id":"shop-fixture","cutoff":"2026-09-01","documents":[{"group_id":"group-fixture","file_sha256":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"label":{"pages":[{"document_number":{"state":"found","text":"P-1"}}],"state":"ready_for_review"}}]}]}`
 
 func TestEvaluationManifestRequiresReviewedSourcesAndExplicitScope(t *testing.T) {
@@ -59,7 +94,7 @@ func TestHoldoutReplayMatchesLiveScoringIncludingFailedOCR(t *testing.T) {
 	}
 	capture := holdoutCapture{Version: holdoutCaptureVersion, Scope: scope, Outcomes: outcomes,
 		Result: holdoutResult{Model: "fixture", Basis: legacyHoldoutBasis, PageCap: 1, Metrics: report}}
-	replayed, err := capture.score(approved)
+	replayed, err := capture.score(approved, false)
 	if err != nil || !reflect.DeepEqual(replayed.Metrics, report) || report.Shops[shop.ID].Expected.Labels != 1 {
 		t.Fatalf("replay did not preserve live failures and denominators: %+v (%v)", replayed.Metrics, err)
 	}
@@ -72,12 +107,12 @@ func TestHoldoutReplayMatchesLiveScoringIncludingFailedOCR(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := capture.score(other); err == nil {
+		if _, err := capture.score(other, false); err == nil {
 			t.Fatal("scored labels for a different capture scope")
 		}
 	}
 	capture.Outcomes = nil
-	if _, err := capture.score(approved); err == nil {
+	if _, err := capture.score(approved, false); err == nil {
 		t.Fatal("scored a capture missing a document outcome")
 	}
 }
@@ -106,12 +141,12 @@ func TestHoldoutReplayRecomputesReviewedCountsAndUsageFromCapturedCases(t *testi
 		Outcomes: []booking.HoldoutObservation{{ShopID: shop.ID, GroupID: doc.GroupID, PageCount: 1, Pages: doc.Label.Pages,
 			State: doc.Label.State, Lines: doc.Label.Lines, VAT: noTax, WHT: noTax, GeminiUsage: usage}},
 	}
-	result, err := capture.score(approved)
+	result, err := capture.score(approved, false)
 	if err != nil || result.Metrics.VerifiedReadyDrafts != 1 || result.Metrics.GeminiUsage == nil || result.Metrics.GeminiUsage.OCR != usage.OCR {
 		t.Fatalf("replay duplicated token totals or kept stale review counts: %+v, %v", result.Metrics, err)
 	}
 	capture.Outcomes[0].GeminiUsage = nil
-	result, err = capture.score(approved)
+	result, err = capture.score(approved, false)
 	if err != nil || result.Metrics.VerifiedReadyDrafts != 1 || result.Metrics.GeminiUsage != nil {
 		t.Fatalf("legacy capture should keep usage unknown: %+v, %v", result.Metrics, err)
 	}

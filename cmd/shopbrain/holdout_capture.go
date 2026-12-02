@@ -33,40 +33,73 @@ func openNewHoldoutCapture(path string) (*os.File, error) {
 	return file, nil
 }
 
-func (capture holdoutCapture) score(reviewed evaluationManifest) (holdoutResult, error) {
+type holdoutReviewCoverage struct {
+	Captured                    int  `json:"captured_documents"`
+	Reviewed                    int  `json:"reviewed_documents"`
+	Scored                      int  `json:"scored_documents"`
+	Partial                     bool `json:"partial"`
+	RunUsageCoversEntireCapture bool `json:"legacy_run_usage_covers_entire_capture"`
+}
+
+func (capture holdoutCapture) score(reviewed evaluationManifest, allowPartial bool) (holdoutResult, error) {
 	result := capture.Result
 	result.Metrics.Shops = nil
 	result.Metrics.GeminiUsage = nil
 	result.Metrics.VerifiedReadyDrafts = 0
-	if capture.Version != holdoutCaptureVersion || (result.Basis != holdoutBasis && result.Basis != legacyHoldoutBasis) || result.Model == "" ||
-		len(reviewed.Shops) == 0 || len(capture.Scope.Shops) != len(reviewed.Shops) {
+	if capture.Version != holdoutCaptureVersion || (result.Basis != holdoutBasis && result.Basis != legacyHoldoutBasis) || result.Model == "" || len(reviewed.Shops) == 0 {
 		return holdoutResult{}, fmt.Errorf("capture and reviewed manifest use different scopes or formats")
 	}
+	type capturedDocument struct {
+		cutoff  string
+		hashes  []string
+		outcome booking.HoldoutObservation
+	}
+	originals := make(map[[2]string]capturedDocument)
 	index := 0
-	for n, shop := range reviewed.Shops {
-		frozen := capture.Scope.Shops[n]
-		if shop.ID != frozen.ID || shop.Cutoff != frozen.Cutoff || len(shop.Documents) != len(frozen.Documents) {
-			return holdoutResult{}, fmt.Errorf("shop %d differs from the capture scope", n+1)
-		}
-		for d, doc := range shop.Documents {
-			original := frozen.Documents[d]
-			if doc.GroupID != original.GroupID || !slices.EqualFunc(doc.FileSHA256, original.FileSHA256, strings.EqualFold) || index >= len(capture.Outcomes) {
-				return holdoutResult{}, fmt.Errorf("shop %d document %d differs from the capture scope", n+1, d+1)
+	for _, shop := range capture.Scope.Shops {
+		for _, doc := range shop.Documents {
+			key := [2]string{shop.ID, doc.GroupID}
+			if _, exists := originals[key]; exists || index >= len(capture.Outcomes) {
+				return holdoutResult{}, fmt.Errorf("capture has a duplicate document or a missing result")
 			}
 			outcome := capture.Outcomes[index]
-			if shop.ID != outcome.ShopID || doc.GroupID != outcome.GroupID || result.Metrics.Score(outcome, doc.Label) != nil {
-				return holdoutResult{}, fmt.Errorf("shop %d document %d has invalid captured results or review labels", n+1, d+1)
+			if outcome.ShopID != shop.ID || outcome.GroupID != doc.GroupID {
+				return holdoutResult{}, fmt.Errorf("capture scope and document results disagree")
 			}
+			originals[key] = capturedDocument{shop.Cutoff, doc.FileSHA256, outcome}
 			index++
 		}
 	}
 	if index != len(capture.Outcomes) {
 		return holdoutResult{}, fmt.Errorf("capture contains additional document results")
 	}
+	coverage := holdoutReviewCoverage{Captured: len(originals), RunUsageCoversEntireCapture: true}
+	for n, shop := range reviewed.Shops {
+		for d, doc := range shop.Documents {
+			key := [2]string{shop.ID, doc.GroupID}
+			original, found := originals[key]
+			if !found || shop.Cutoff != original.cutoff || !slices.EqualFunc(doc.FileSHA256, original.hashes, strings.EqualFold) {
+				return holdoutResult{}, fmt.Errorf("shop %d document %d differs from the capture scope", n+1, d+1)
+			}
+			if result.Metrics.Score(original.outcome, doc.Label) != nil {
+				return holdoutResult{}, fmt.Errorf("shop %d document %d has invalid captured results or review labels", n+1, d+1)
+			}
+			delete(originals, key)
+			coverage.Reviewed++
+			if original.outcome.PageCount > 0 {
+				coverage.Scored++
+			}
+		}
+	}
+	coverage.Partial = len(originals) > 0
+	if coverage.Reviewed == 0 || (coverage.Partial && !allowPartial) {
+		return holdoutResult{}, fmt.Errorf("replay requires a complete review or -holdout-partial-review with reviewed documents")
+	}
+	result.Coverage = &coverage
 	return result, nil
 }
 
-func replayHoldout(reviewedPath, capturePath string) error {
+func replayHoldout(reviewedPath, capturePath string, allowPartial bool) error {
 	reviewed, err := openEvaluationScope(reviewedPath, true)
 	if err != nil {
 		return err
@@ -84,7 +117,7 @@ func replayHoldout(reviewedPath, capturePath string) error {
 	if decoder.Decode(&capture) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF || limited.N == 0 {
 		return fmt.Errorf("invalid capture JSON")
 	}
-	result, err := capture.score(reviewed)
+	result, err := capture.score(reviewed, allowPartial)
 	if err != nil {
 		return err
 	}
