@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+func TestKnowledgeDraftCanReplaceAFormerAccountFromThisShopsHistory(t *testing.T) {
+	b := &Brain{
+		chart: map[string]Account{"510": {Code: "510", Name: "ค่าขนส่ง"}},
+		Usage: Usage{Accounts: []AccountUsage{{Code: "499", Name: "รหัสเก่าค่าขนส่ง", Count: 1}}},
+	}
+	const text = "ตั้งแต่ 2026-11-25 ใช้บัญชี 510 แทน 499 ทั้งกิจการ"
+	ctx := b.knowledgeDraftContext(text)
+	if len(ctx.HistoricalAccounts) != 1 || ctx.HistoricalAccounts[0].Code != "499" {
+		t.Fatalf("the model should receive the named former account: %+v", ctx)
+	}
+	proposal := draftProposal{Kind: "remap", Data: KnowledgeData{FromAccount: "499", ToAccount: "510", EffectiveDate: "2026-11-25"}}
+	if draft := b.prepareKnowledgeDraft(text, proposal); draft.Data == nil || draft.Data.FromAccount != "499" {
+		t.Fatalf("expected a verified remap from this shop's history: %+v", draft)
+	}
+	proposal.Data.ToAccount, proposal.Data.FromAccount = "499", "510"
+	if draft := b.prepareKnowledgeDraft(text, proposal); draft.Data != nil || draft.Question == "" {
+		t.Fatalf("former account accepted as a new posting account: %+v", draft)
+	}
+}
+
 func TestKnowledgeDraftValidation(t *testing.T) {
 	b := &Brain{chart: map[string]Account{
 		"510": {Code: "510", Name: "ค่าขนส่ง"},

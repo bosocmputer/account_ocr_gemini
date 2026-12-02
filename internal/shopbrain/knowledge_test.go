@@ -29,15 +29,15 @@ func TestKnowledgeRulePrecedence(t *testing.T) {
 func TestKnowledgeValidateRejectsMissingAccountOrSide(t *testing.T) {
 	chart := map[string]Account{"510": {}, "110": {}}
 	data := KnowledgeData{DocFormat: "PV", EffectiveDate: "2026-11-26", Lines: []KnowledgeLine{{AccountCode: "510", Side: "D"}, {AccountCode: "110", Side: "C"}}}
-	if err := validateKnowledge("rule", &data, chart); err != nil {
+	if err := validateKnowledge("rule", &data, chart, false); err != nil {
 		t.Fatal(err)
 	}
 	data.Lines[1].AccountCode = "other"
-	if validateKnowledge("rule", &data, chart) == nil {
+	if validateKnowledge("rule", &data, chart, false) == nil {
 		t.Fatal("accepted an unknown account")
 	}
 	data.Lines = data.Lines[:1]
-	if validateKnowledge("rule", &data, chart) == nil {
+	if validateKnowledge("rule", &data, chart, false) == nil {
 		t.Fatal("accepted a rule with only debit")
 	}
 }

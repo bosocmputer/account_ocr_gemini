@@ -56,7 +56,16 @@ func knowledgeAliases(items []KnowledgeItem) []string {
 	return out
 }
 
-func validateKnowledge(kind string, data *KnowledgeData, chart map[string]Account) error {
+func (b *Brain) formerAccount(code string) (AccountUsage, bool) {
+	for _, account := range b.Usage.Accounts {
+		if code != "" && account.Code == code && !account.InChart && account.Count > 0 {
+			return account, true
+		}
+	}
+	return AccountUsage{}, false
+}
+
+func validateKnowledge(kind string, data *KnowledgeData, chart map[string]Account, formerOrigin bool) error {
 	for _, field := range []*string{&data.Name, &data.Text, &data.PartyTaxID, &data.PartyCode, &data.PartyKind, &data.Contains, &data.DocFormat, &data.BillType, &data.EffectiveDate, &data.FromAccount, &data.ToAccount} {
 		*field = strings.TrimSpace(*field)
 		if utf8.RuneCountInString(*field) > 1000 {
@@ -87,9 +96,9 @@ func validateKnowledge(kind string, data *KnowledgeData, chart map[string]Accoun
 	}
 	if kind == "remap" {
 		_, from := chart[data.FromAccount]
-		_, to := chart[data.ToAccount]
-		if !from || !to || data.FromAccount == data.ToAccount {
-			return errors.New("บัญชีเดิมและบัญชีใหม่ต้องต่างกันและมีในผังบัญชีของร้าน")
+		to := chart[data.ToAccount]
+		if data.FromAccount == "" || (!from && !formerOrigin) || !to.AllowsPosting() || data.FromAccount == data.ToAccount {
+			return errors.New("บัญชีเดิมต้องอยู่ในผัง ประวัติการลงบัญชี หรือกฎเดิมของกิจการ และบัญชีใหม่ต้องลงรายการได้และใช้รหัสต่างกัน")
 		}
 		*data = KnowledgeData{FromAccount: data.FromAccount, ToAccount: data.ToAccount, EffectiveDate: data.EffectiveDate}
 		return nil

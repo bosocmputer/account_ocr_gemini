@@ -176,4 +176,12 @@ func TestShopKnowledgeOwnerHistoryAndPrompt(t *testing.T) {
 	if len(store.history) != 4 || store.history[3].After.Active || store.history[1].Before.Data.Name != "ชื่อบนบิลกรณีทดสอบ" {
 		t.Fatalf("unexpected audit history: %+v", store.history)
 	}
+	retired := KnowledgeItem{ID: "previous-remap", ShopID: "shopA", Kind: "remap", Active: true, Revision: 1,
+		Data: KnowledgeData{FromAccount: "retired", ToAccount: "53000", EffectiveDate: "2026-11-01"}}
+	if err := store.SaveKnowledge(context.Background(), nil, retired, "create"); err != nil {
+		t.Fatal(err)
+	}
+	remapPath := "/knowledge/previous-remap?shopid=shopA"
+	request("PUT", remapPath, "owner", `{"kind":"remap","data":{"from_account":"retired","to_account":"51212","effective_date":"2026-11-02"},"revision":1}`, 200)
+	request("PUT", remapPath, "owner", `{"kind":"remap","data":{"from_account":"unrelated","to_account":"51212","effective_date":"2026-11-02"},"revision":2}`, 400)
 }

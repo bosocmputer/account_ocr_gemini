@@ -133,14 +133,32 @@ func (h *Handlers) SaveShopKnowledge(c *gin.Context) {
 		row.Data, row.Note = before.Data, before.Note
 	} else {
 		var chart map[string]Account
+		var allowedRemapOrigin bool
 		if in.Kind == "rule" || in.Kind == "remap" {
 			b, ok := h.brain(c, shopID)
 			if !ok {
 				return
 			}
 			chart = b.chart
+			if in.Kind == "remap" {
+				origin := strings.TrimSpace(row.Data.FromAccount)
+				_, former := b.formerAccount(origin)
+				_, inChart := chart[origin]
+				allowedRemapOrigin = former || inChart || (before != nil && before.Data.FromAccount == origin)
+				if h.ReadPostingAccounts != nil {
+					accounts, err := h.ReadPostingAccounts(ctx, shopID, []string{strings.TrimSpace(row.Data.ToAccount)})
+					if err != nil {
+						knowledgeError(c, http.StatusServiceUnavailable, "โหลดผังบัญชีล่าสุดไม่สำเร็จ กรุณาลองใหม่")
+						return
+					}
+					chart = make(map[string]Account, len(accounts))
+					for _, account := range accounts {
+						chart[account.Code] = account
+					}
+				}
+			}
 		}
-		if err := validateKnowledge(in.Kind, &row.Data, chart); err != nil {
+		if err := validateKnowledge(in.Kind, &row.Data, chart, allowedRemapOrigin); err != nil {
 			knowledgeError(c, http.StatusBadRequest, err.Error())
 			return
 		}
