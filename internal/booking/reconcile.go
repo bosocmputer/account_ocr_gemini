@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -22,24 +23,33 @@ const (
 )
 
 var (
-	ErrLedgerMismatch = errors.New("posted journal does not match the save intent")
-	ErrLedgerExists   = errors.New("journal number already in use")
-	ErrSaveLocked     = errors.New("booking save already reserved")
+	ErrLedgerMismatch    = errors.New("posted journal does not match the save intent")
+	ErrLedgerExists      = errors.New("journal number already in use")
+	ErrSaveLocked        = errors.New("booking save already reserved")
+	ErrTaxReviewRequired = errors.New("booking tax differences require acknowledgement")
 )
 
 type SaveAttempt struct {
-	ID               string     `bson:"save_attempt_id" json:"save_attempt_id"`
-	DocumentID       string     `bson:"document_id" json:"document_id"`
-	DraftID          string     `bson:"draft_id" json:"-"`
-	DraftVersion     int64      `bson:"draft_version" json:"draft_version"`
-	DocNo            string     `bson:"docno" json:"docno"`
-	Proof            string     `bson:"proof" json:"-"`
-	ReferenceProof   string     `bson:"reference_proof,omitempty" json:"-"`
-	State            string     `bson:"state" json:"state"`
-	Actor            string     `bson:"actor" json:"actor"`
-	StartedAt        time.Time  `bson:"started_at" json:"started_at"`
-	JournalID        string     `bson:"journal_id,omitempty" json:"journal_id,omitempty"`
-	JournalVersionAt *time.Time `bson:"journal_version_at,omitempty" json:"journal_version_at,omitempty"`
+	ID               string         `bson:"save_attempt_id" json:"save_attempt_id"`
+	DocumentID       string         `bson:"document_id" json:"document_id"`
+	DraftID          string         `bson:"draft_id" json:"-"`
+	DraftVersion     int64          `bson:"draft_version" json:"draft_version"`
+	DocNo            string         `bson:"docno" json:"docno"`
+	Proof            string         `bson:"proof" json:"-"`
+	ReferenceProof   string         `bson:"reference_proof,omitempty" json:"-"`
+	State            string         `bson:"state" json:"state"`
+	Actor            string         `bson:"actor" json:"actor"`
+	StartedAt        time.Time      `bson:"started_at" json:"started_at"`
+	JournalID        string         `bson:"journal_id,omitempty" json:"journal_id,omitempty"`
+	JournalVersionAt *time.Time     `bson:"journal_version_at,omitempty" json:"journal_version_at,omitempty"`
+	TaxReview        []saveTaxCheck `bson:"tax_review,omitempty" json:"tax_review,omitempty"`
+}
+
+type saveTaxCheck struct {
+	Tax      string `bson:"tax" json:"tax"`
+	State    string `bson:"state" json:"state"`
+	Observed *int64 `bson:"observed_satang,omitempty" json:"observed_satang,omitempty"`
+	Entered  int64  `bson:"entered_satang" json:"entered_satang"`
 }
 
 func (a SaveAttempt) matchesProof(proof, referenceProof string) bool {
@@ -238,13 +248,65 @@ func journalMatchesDraft(journal LedgerJournal, draft Draft) bool {
 	return true
 }
 
+func journalTaxChecks(journal LedgerJournal, draft Draft) ([]saveTaxCheck, error) {
+	var vat, withholding int64
+	for _, row := range journal.VAT {
+		if !addSignedTax(&vat, row.Amount) {
+			return nil, ErrInput
+		}
+	}
+	for _, row := range journal.WHT {
+		for _, detail := range row.Details {
+			if !addSignedTax(&withholding, detail.Amount) {
+				return nil, ErrInput
+			}
+		}
+	}
+	var checks []saveTaxCheck
+	for _, entry := range []struct {
+		tax     string
+		review  TaxReview
+		entered int64
+	}{{"vat", draft.VAT, vat}, {"withholding", draft.WHT, withholding}} {
+		review := entry.review
+		check := saveTaxCheck{Tax: entry.tax, Observed: review.AmountSatang, Entered: entry.entered}
+		switch {
+		case review.AmountObservation == ObservationUnclear:
+			check.State = ObservationUnclear
+		case review.AmountSatang == nil:
+			if review.State != "" || review.AmountObservation == ObservationMissing {
+				check.State = ObservationMissing
+			}
+		case *review.AmountSatang != entry.entered:
+			check.State = "different"
+		}
+		if check.State != "" {
+			checks = append(checks, check)
+		}
+	}
+	return checks, nil
+}
+
+func addSignedTax(total *int64, amount float64) bool {
+	satang, ok := ledgerSatang(math.Abs(amount))
+	if !ok {
+		return false
+	}
+	if amount < 0 {
+		satang = -satang
+	}
+	*total += satang
+	return *total >= -maxExactSatang && *total <= maxExactSatang
+}
+
 type documentActionRequest struct {
-	ShopID          string         `json:"shopid"`
-	Action          string         `json:"action"`
-	ExpectedVersion int64          `json:"expected_version"`
-	Journal         *LedgerJournal `json:"journal,omitempty"`
-	SaveAttemptID   string         `json:"save_attempt_id,omitempty"`
-	ConfirmedDate   string         `json:"confirmed_document_date,omitempty"`
+	ShopID                string         `json:"shopid"`
+	Action                string         `json:"action"`
+	ExpectedVersion       int64          `json:"expected_version"`
+	Journal               *LedgerJournal `json:"journal,omitempty"`
+	SaveAttemptID         string         `json:"save_attempt_id,omitempty"`
+	ConfirmedDate         string         `json:"confirmed_document_date,omitempty"`
+	TaxReviewAcknowledged bool           `json:"tax_review_acknowledged,omitempty"`
 }
 
 func (h Handlers) documentAction(c *gin.Context) {
@@ -303,6 +365,15 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		c.JSON(http.StatusOK, previous)
 		return
 	}
+	taxChecks, err := journalTaxChecks(*req.Journal, draft)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if len(taxChecks) > 0 && !req.TaxReviewAcknowledged {
+		writeError(c, ErrTaxReviewRequired)
+		return
+	}
 	if err := h.checkCurrentSource(ctx, job.Source); err != nil {
 		writeError(c, err)
 		return
@@ -324,6 +395,7 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 	attempt, reserved, err := h.Store.reserveSave(ctx, job, draft, SaveAttempt{
 		ID: uuid.NewString(), DocumentID: documentID, DraftID: draft.ID, DraftVersion: draft.Version,
 		DocNo: req.Journal.DocNo, Proof: proof, ReferenceProof: referenceProof, State: SaveAwaiting, Actor: actor, StartedAt: time.Now().UTC(),
+		TaxReview: taxChecks,
 	})
 	if err != nil {
 		writeError(c, err)

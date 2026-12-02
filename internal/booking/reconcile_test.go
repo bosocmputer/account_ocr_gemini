@@ -53,6 +53,19 @@ func TestNewReferenceProofKeepsLegacyReservationDigest(t *testing.T) {
 	}
 }
 
+func TestBookingTaxChecksUseExactVatAndWithholdingTotals(t *testing.T) {
+	vat, wht := int64(700), int64(300)
+	draft := Draft{VAT: TaxReview{AmountSatang: &vat}, WHT: TaxReview{AmountSatang: &wht}}
+	journal := LedgerJournal{VAT: []LedgerVAT{{Amount: 7.01}, {Amount: -0.01}}, WHT: []LedgerWHT{{Details: []LedgerWHTLine{{Amount: 1.1}, {Amount: 1.9}}}}}
+	if checks, err := journalTaxChecks(journal, draft); err != nil || len(checks) != 0 {
+		t.Fatalf("matching signed VAT and multi-line withholding should pass: %+v, %v", checks, err)
+	}
+	journal.WHT[0].Details[1].Amount = 1.89
+	if checks, err := journalTaxChecks(journal, draft); err != nil || len(checks) != 1 || checks[0].State != "different" || checks[0].Entered != 299 {
+		t.Fatalf("expected one-satang difference to require review: %+v, %v", checks, err)
+	}
+}
+
 func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	s, ctx := testStore(t)
 	job, evidenceID := bookingEvidenceFixture(t, s, ctx, "S-01")
@@ -117,14 +130,17 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		VAT:   []LedgerVAT{{Number: "S-01", Date: at, Base: 100, Rate: 7, Amount: 7}},
 		WHT:   []LedgerWHT{{Number: "WH1", Date: at, Details: []LedgerWHTLine{{Base: 100, Rate: 3, Amount: 3}}}},
 	}
-	makeRequest := func(draftVersion int, journal LedgerJournal) string {
-		raw, err := json.Marshal(map[string]any{"shopid": "shop-a", "action": "begin_save", "expected_version": draftVersion, "journal": journal})
+	makeRequest := func(draftVersion int, journal LedgerJournal, acknowledged bool) string {
+		raw, err := json.Marshal(map[string]any{"shopid": "shop-a", "action": "begin_save", "expected_version": draftVersion, "journal": journal, "tax_review_acknowledged": acknowledged})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(raw)
 	}
-	request := makeRequest(1, journal)
+	if withoutAck := requestBooking(router, "POST", path+"/actions", "shop-a", makeRequest(1, journal, false)); withoutAck.Code != http.StatusUnprocessableEntity || !strings.Contains(withoutAck.Body.String(), "tax_review_required") {
+		t.Fatalf("unreviewed tax amounts can create a save reservation: %d %s", withoutAck.Code, withoutAck.Body)
+	}
+	request := makeRequest(1, journal, true)
 	replies := make(chan int, 2)
 	for range 2 {
 		go func() { replies <- requestBooking(router, "POST", path+"/actions", "shop-a", request).Code }()
@@ -140,6 +156,13 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	var attempt SaveAttempt
 	if err := json.Unmarshal(again.Body.Bytes(), &attempt); again.Code != http.StatusOK || err != nil || attempt.ID == "" || attempt.State != SaveAwaiting {
 		t.Fatalf("durable attempt: %d %s %v", again.Code, again.Body, err)
+	}
+	if checks := attempt.TaxReview; len(checks) != 1 || checks[0].Tax != "withholding" || checks[0].State != "different" ||
+		checks[0].Observed == nil || *checks[0].Observed != 0 || checks[0].Entered != 300 || attempt.Actor != "accountant" {
+		t.Fatalf("the verified reservation is missing the review evidence: %+v", attempt)
+	}
+	if retry := requestBooking(newRouter(), "POST", path+"/actions", "shop-a", makeRequest(1, journal, false)); retry.Code != http.StatusOK {
+		t.Fatalf("existing reservation must be resumable without asking for new acknowledgement: %d %s", retry.Code, retry.Body)
 	}
 	if rec := requestBooking(router, "PATCH", path+"/draft", "shop-a", `{"shopid":"shop-a","expected_version":1,"lines":[]}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "save_locked") {
 		t.Fatalf("a reserved draft could be edited: %d %s", rec.Code, rec.Body)

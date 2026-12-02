@@ -395,6 +395,8 @@ func writeError(c *gin.Context, err error) {
 		code, message = http.StatusConflict, "source_changed"
 	case errors.Is(err, ErrReviewLines):
 		code, message = http.StatusUnprocessableEntity, "invalid_review_lines"
+	case errors.Is(err, ErrTaxReviewRequired):
+		code, message = http.StatusUnprocessableEntity, "tax_review_required"
 	case errors.Is(err, ErrLedgerMismatch):
 		code, message = http.StatusConflict, "ledger_mismatch"
 	case errors.Is(err, ErrLedgerExists):
