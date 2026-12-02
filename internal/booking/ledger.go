@@ -100,7 +100,7 @@ func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) (
 		"vats.vatyear": 1, "vats.vatbase": 1, "vats.vatrate": 1, "vats.vatamount": 1, "vats.exceptvat": 1,
 		"vats.custtaxid": 1, "vats.branchcode": 1, "vats.vatsubmit": 1,
 		"taxes.taxdocno": 1, "taxes.taxdate": 1, "taxes.taxtype": 1, "taxes.conditiontaxtype": 1, "taxes.custtype": 1,
-		"taxes.custtaxid": 1, "taxes.taxsubmit": 1, "taxes.taxsubmitmonth": 1, "taxes.taxsubmityear": 1,
+		"taxes.custtaxid": 1, "taxes.taxsubmit": 1, "taxes.taxsubmitmonth": 1, "taxes.taxsubmityear": 1, "taxes.taxamount": 1,
 		"taxes.details.taxbase": 1, "taxes.details.taxrate": 1, "taxes.details.taxamount": 1,
 	})
 }
@@ -211,6 +211,16 @@ func journalProof(journal LedgerJournal) (string, error) {
 	}
 	for i := range journal.WHT {
 		journal.WHT[i].Date = ledgerDay(journal.WHT[i].Date)
+		row := journal.WHT[i]
+		// The form only sends detail amounts. Legacy writers may also supply
+		// a header total, with zero used as the default for an unset total.
+		if row.LegacyAmount != nil && *row.LegacyAmount != 0 {
+			total, valid := ledgerSatang(*row.LegacyAmount)
+			detailTotal := sumWithholding(row.Details, func(line LedgerWHTLine) float64 { return line.Amount })
+			if !valid || detailTotal == nil || total != *detailTotal {
+				return "", ErrLedgerMismatch
+			}
+		}
 		details, err := orderLedgerRows(journal.WHT[i].Details)
 		if err != nil {
 			return "", err

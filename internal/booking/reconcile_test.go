@@ -13,6 +13,28 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
+func TestJournalProofPreservesReservationsWhenLegacyWithholdingTotalMatches(t *testing.T) {
+	journal := LedgerJournal{
+		DocNo: "PV001", BookCode: "PV", DocDate: time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC),
+		WHT: []LedgerWHT{{Details: []LedgerWHTLine{{Amount: 1.15}, {Amount: 1.85}}}},
+	}
+	want, err := journalProof(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, amount := range []float64{0, 3, 3.01, 3.004, -3} {
+		journal.WHT[0].LegacyAmount = &amount
+		got, err := journalProof(journal)
+		if amount == 0 || amount == 3 {
+			if err != nil || got != want {
+				t.Fatalf("equivalent header total changed a saved reservation: %v", err)
+			}
+		} else if err != ErrLedgerMismatch {
+			t.Fatalf("accepted conflicting header total %v: %v", amount, err)
+		}
+	}
+}
+
 func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	s, ctx := testStore(t)
 	job, evidenceID := bookingEvidenceFixture(t, s, ctx, "S-01")
@@ -154,7 +176,13 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if missingRef := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); missingRef.Code != http.StatusConflict || refreshes != 0 {
 		t.Fatalf("a ledger row without the reserved source was confirmed: %d %s", missingRef.Code, missingRef.Body)
 	}
-	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"documentref": job.Source.GroupID}}); err != nil {
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"documentref": job.Source.GroupID, "taxes.0.taxamount": 4.0}}); err != nil {
+		t.Fatal(err)
+	}
+	if taxMismatch := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); taxMismatch.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("conflicting withholding totals were confirmed: %d %s", taxMismatch.Code, taxMismatch.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"taxes.0.taxamount": 3.0}}); err != nil {
 		t.Fatal(err)
 	}
 	final := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile)
