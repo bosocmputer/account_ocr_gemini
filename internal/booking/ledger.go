@@ -18,22 +18,23 @@ import (
 // LedgerJournal is the accounting projection of a journal. It is used for
 // comparing a save intent with the posted record, not for writing the ledger.
 type LedgerJournal struct {
-	ID          string       `bson:"guidfixed" json:"-"`
-	CreatedAt   time.Time    `bson:"createdat" json:"-"`
-	UpdatedAt   time.Time    `bson:"updatedat" json:"-"`
-	DocNo       string       `bson:"docno" json:"docno"`
-	DocumentRef string       `bson:"documentref" json:"documentref"`
-	ExternalRef string       `bson:"exdocrefno" json:"-"`
-	DocDate     time.Time    `bson:"docdate" json:"docdate"`
-	BookCode    string       `bson:"bookcode" json:"bookcode"`
-	BranchCode  string       `bson:"branchcode" json:"branchcode"`
-	DocFormat   string       `bson:"docformat" json:"docformat"`
-	PartyType   int          `bson:"debtaccounttype" json:"debtaccounttype"`
-	Debtor      LedgerParty  `bson:"debtor" json:"debtor"`
-	Creditor    LedgerParty  `bson:"creditor" json:"creditor"`
-	Lines       []LedgerLine `bson:"journaldetail" json:"journaldetail"`
-	VAT         []LedgerVAT  `bson:"vats" json:"vats"`
-	WHT         []LedgerWHT  `bson:"taxes" json:"taxes"`
+	ID              string       `bson:"guidfixed" json:"-"`
+	CreatedAt       time.Time    `bson:"createdat" json:"-"`
+	UpdatedAt       time.Time    `bson:"updatedat" json:"-"`
+	DocNo           string       `bson:"docno" json:"docno"`
+	DocumentRef     string       `bson:"documentref" json:"documentref"`
+	ExternalRef     string       `bson:"exdocrefno" json:"exdocrefno,omitempty"`
+	ExternalRefDate *time.Time   `bson:"exdocrefdate,omitempty" json:"exdocrefdate,omitempty"`
+	DocDate         time.Time    `bson:"docdate" json:"docdate"`
+	BookCode        string       `bson:"bookcode" json:"bookcode"`
+	BranchCode      string       `bson:"branchcode" json:"branchcode"`
+	DocFormat       string       `bson:"docformat" json:"docformat"`
+	PartyType       int          `bson:"debtaccounttype" json:"debtaccounttype"`
+	Debtor          LedgerParty  `bson:"debtor" json:"debtor"`
+	Creditor        LedgerParty  `bson:"creditor" json:"creditor"`
+	Lines           []LedgerLine `bson:"journaldetail" json:"journaldetail"`
+	VAT             []LedgerVAT  `bson:"vats" json:"vats"`
+	WHT             []LedgerWHT  `bson:"taxes" json:"taxes"`
 }
 
 type LedgerParty struct {
@@ -94,6 +95,7 @@ func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) (
 	return r.find(ctx, bson.M{"shopid": shopID, "docno": docNo, "deletedat": nil}, bson.M{
 		"_id": 0, "guidfixed": 1, "createdat": 1, "updatedat": 1,
 		"docno": 1, "documentref": 1, "docdate": 1, "bookcode": 1, "branchcode": 1, "docformat": 1,
+		"exdocrefno": 1, "exdocrefdate": 1,
 		"debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
 		"journaldetail.accountcode": 1, "journaldetail.debitamount": 1, "journaldetail.creditamount": 1,
 		"vats.vatdocno": 1, "vats.vatdate": 1, "vats.vattype": 1, "vats.vatmode": 1, "vats.vatperiod": 1,
@@ -203,6 +205,9 @@ func journalProof(journal LedgerJournal) (string, error) {
 		return "", ErrInput
 	}
 	journal.DocDate = ledgerDay(journal.DocDate)
+	// Reference fields have their own proof so saved ledger-v1 attempts keep
+	// the same digest and can still be reopened across upgrades.
+	journal.ExternalRef, journal.ExternalRefDate = "", nil
 	journal.Lines = slices.Clone(journal.Lines)
 	journal.VAT = slices.Clone(journal.VAT)
 	journal.WHT = slices.Clone(journal.WHT)
@@ -242,6 +247,14 @@ func journalProof(journal LedgerJournal) (string, error) {
 		return "", ErrInput
 	}
 	return evidenceKey("ledger-v1", string(content)), nil
+}
+
+func journalReferenceProof(journal LedgerJournal) string {
+	date := ""
+	if journal.ExternalRefDate != nil && !journal.ExternalRefDate.IsZero() {
+		date = ledgerDay(*journal.ExternalRefDate).Format(time.DateOnly)
+	}
+	return evidenceKey("ledger-reference-v1", strings.TrimSpace(journal.ExternalRef), date)
 }
 
 func orderLedgerRows[T any](rows []T) ([]T, error) {

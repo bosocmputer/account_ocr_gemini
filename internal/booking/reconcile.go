@@ -34,11 +34,16 @@ type SaveAttempt struct {
 	DraftVersion     int64      `bson:"draft_version" json:"draft_version"`
 	DocNo            string     `bson:"docno" json:"docno"`
 	Proof            string     `bson:"proof" json:"-"`
+	ReferenceProof   string     `bson:"reference_proof,omitempty" json:"-"`
 	State            string     `bson:"state" json:"state"`
 	Actor            string     `bson:"actor" json:"actor"`
 	StartedAt        time.Time  `bson:"started_at" json:"started_at"`
 	JournalID        string     `bson:"journal_id,omitempty" json:"journal_id,omitempty"`
 	JournalVersionAt *time.Time `bson:"journal_version_at,omitempty" json:"journal_version_at,omitempty"`
+}
+
+func (a SaveAttempt) matchesProof(proof, referenceProof string) bool {
+	return a.Proof == proof && (a.ReferenceProof == "" || a.ReferenceProof == referenceProof)
 }
 
 func (j Job) saveFor(documentID string) *SaveAttempt {
@@ -119,7 +124,7 @@ func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt S
 	selected := initial.activeDraftID(initial.rootDraftID(draft.DocumentID))
 	for range 8 {
 		if previous := job.saveFor(attempt.DocumentID); previous != nil {
-			if previous.Proof == attempt.Proof && previous.DraftVersion == attempt.DraftVersion && previous.DraftID == attempt.DraftID {
+			if previous.matchesProof(attempt.Proof, attempt.ReferenceProof) && previous.DraftVersion == attempt.DraftVersion && previous.DraftID == attempt.DraftID {
 				return *previous, false, nil
 			}
 			return SaveAttempt{}, false, ErrSaveLocked
@@ -289,8 +294,9 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		writeError(c, ErrLedgerMismatch)
 		return
 	}
+	referenceProof := journalReferenceProof(*req.Journal)
 	if previous := job.saveFor(documentID); previous != nil {
-		if previous.Proof != proof || previous.DraftVersion != draft.Version {
+		if !previous.matchesProof(proof, referenceProof) || previous.DraftVersion != draft.Version {
 			writeError(c, ErrSaveLocked)
 			return
 		}
@@ -317,7 +323,7 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 	}
 	attempt, reserved, err := h.Store.reserveSave(ctx, job, draft, SaveAttempt{
 		ID: uuid.NewString(), DocumentID: documentID, DraftID: draft.ID, DraftVersion: draft.Version,
-		DocNo: req.Journal.DocNo, Proof: proof, State: SaveAwaiting, Actor: actor, StartedAt: time.Now().UTC(),
+		DocNo: req.Journal.DocNo, Proof: proof, ReferenceProof: referenceProof, State: SaveAwaiting, Actor: actor, StartedAt: time.Now().UTC(),
 	})
 	if err != nil {
 		writeError(c, err)
@@ -380,7 +386,7 @@ func (h Handlers) reconcileSave(c *gin.Context, shopID, attemptID, journalID str
 	ledger := journals[0]
 	proof, err := journalProof(ledger)
 	reason := "save_confirmed"
-	if len(journals) != 1 || err != nil || proof != attempt.Proof || !identifier.MatchString(ledger.ID) ||
+	if len(journals) != 1 || err != nil || !attempt.matchesProof(proof, journalReferenceProof(ledger)) || !identifier.MatchString(ledger.ID) ||
 		(journalID != "" && ledger.ID != journalID) ||
 		(ledger.CreatedAt.IsZero() && ledger.UpdatedAt.IsZero()) {
 		attempt.State, reason = SaveReview, "ledger_mismatch"

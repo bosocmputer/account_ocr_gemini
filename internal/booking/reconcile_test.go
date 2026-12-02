@@ -35,6 +35,24 @@ func TestJournalProofPreservesReservationsWhenLegacyWithholdingTotalMatches(t *t
 	}
 }
 
+func TestNewReferenceProofKeepsLegacyReservationDigest(t *testing.T) {
+	date := time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC)
+	journal := LedgerJournal{DocNo: "PV001", BookCode: "PV", DocDate: date}
+	oldProof, err := journalProof(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal.ExternalRef, journal.ExternalRefDate = "INV-1", &date
+	proof, err := journalProof(journal)
+	legacy := SaveAttempt{Proof: oldProof}
+	current := SaveAttempt{Proof: proof, ReferenceProof: journalReferenceProof(journal)}
+	journal.ExternalRef = "INV-2"
+	other := journalReferenceProof(journal)
+	if err != nil || !legacy.matchesProof(proof, other) || current.matchesProof(proof, other) {
+		t.Fatalf("legacy and new attempts did not enforce their respective reference checks: %v", err)
+	}
+}
+
 func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	s, ctx := testStore(t)
 	job, evidenceID := bookingEvidenceFixture(t, s, ctx, "S-01")
@@ -94,6 +112,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	at := time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC)
 	journal := LedgerJournal{
 		DocNo: "PV001", DocumentRef: job.Source.GroupID, DocDate: at, BookCode: "PV",
+		ExternalRef: "INV-ORIGINAL", ExternalRefDate: &at,
 		Lines: []LedgerLine{{Code: "500", Debit: 107}, {Code: "200", Credit: 107}},
 		VAT:   []LedgerVAT{{Number: "S-01", Date: at, Base: 100, Rate: 7, Amount: 7}},
 		WHT:   []LedgerWHT{{Number: "WH1", Date: at, Details: []LedgerWHTLine{{Base: 100, Rate: 3, Amount: 3}}}},
@@ -182,7 +201,19 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if taxMismatch := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); taxMismatch.Code != http.StatusConflict || refreshes != 0 {
 		t.Fatalf("conflicting withholding totals were confirmed: %d %s", taxMismatch.Code, taxMismatch.Body)
 	}
-	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"taxes.0.taxamount": 3.0}}); err != nil {
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"taxes.0.taxamount": 3.0, "exdocrefno": "OTHER-INVOICE"}}); err != nil {
+		t.Fatal(err)
+	}
+	if badRef := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); badRef.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("different document reference was confirmed: %d %s", badRef.Code, badRef.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"exdocrefno": journal.ExternalRef, "exdocrefdate": at.AddDate(0, 0, 1)}}); err != nil {
+		t.Fatal(err)
+	}
+	if badDate := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); badDate.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("different reference date was confirmed: %d %s", badDate.Code, badDate.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"exdocrefdate": at.Add(time.Hour)}}); err != nil {
 		t.Fatal(err)
 	}
 	final := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile)
