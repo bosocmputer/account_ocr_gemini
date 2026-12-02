@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func requestBooking(router http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
@@ -85,6 +87,73 @@ func TestBookingCurrentJobUsesTheCanonicalSourceVersion(t *testing.T) {
 	source.Version = strings.Repeat("e", 64)
 	if rec := requestBooking(router, "GET", path, "shop-a", ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("changed source returned old job: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAcceptedSourceCanBeRecoveredWithoutBrowser(t *testing.T) {
+	store, ctx := testStore(t)
+	groups := store.jobs.Database().Collection("documentImageGroups")
+	const host = "account.blob.core.windows.net"
+	const groupID = "uploaded-group"
+	// Main API registration already completed. No booking requests or browser
+	// storage survived the interrupted upload page.
+	if _, err := groups.InsertOne(ctx, bson.M{
+		"shopid": "shop-a", "guidfixed": groupID, "imagereferences": []bson.M{
+			{"documentimageguid": "registered-file", "imageuri": "https://" + host + "/container/shop-a/bill.pdf", "xorder": 1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *gin.Engine {
+		router := gin.New()
+		Handlers{
+			Store: NewStore(store.jobs.Database()), Resolve: NewCatalog(groups, host).Resolve,
+			Authorize: func(_ context.Context, token, shop string) error {
+				if token == shop {
+					return nil
+				}
+				return ErrForbidden
+			},
+		}.Register(router.Group("/billscan/api/v1/booking"))
+		return router
+	}
+	status := func(router *gin.Engine, expected string) SourceStatus {
+		t.Helper()
+		res := requestBooking(router, "POST", "/jobs/status", "shop-a", `{"shopid":"shop-a","group_ids":["uploaded-group"]}`)
+		var rows []SourceStatus
+		if err := json.Unmarshal(res.Body.Bytes(), &rows); res.Code != http.StatusOK || err != nil || len(rows) != 1 || rows[0].Status != expected || rows[0].SourceVersion == "" {
+			t.Fatalf("recovered status: %d %s %v", res.Code, res.Body, err)
+		}
+		return rows[0]
+	}
+	router := open()
+	uploaded := status(router, "not_queued")
+	if uploaded.JobID != "" {
+		t.Fatal("recovering a registered upload must not create a job until it is submitted")
+	}
+	var recoveredJobID string
+	batches := map[string]string{}
+	for _, submission := range []string{"recovered-upload", "recovered-upload", "second-browser"} {
+		req := fmt.Sprintf(`{"shopid":"shop-a","submission_id":%q,"groups":[{"group_id":%q,"source_version":%q}],"retry_unready":true}`, submission, groupID, uploaded.SourceVersion)
+		res := requestBooking(open(), "POST", "/jobs", "shop-a", req)
+		var batch Batch
+		if err := json.Unmarshal(res.Body.Bytes(), &batch); res.Code != http.StatusAccepted || err != nil || batch.ID == "" ||
+			len(batch.Outcomes) != 1 || batch.Outcomes[0].GroupID != groupID || batch.Outcomes[0].JobID == "" {
+			t.Fatalf("recover upload submission: %d %s %v", res.Code, res.Body, err)
+		}
+		if prior := batches[submission]; prior != "" && prior != batch.ID {
+			t.Fatalf("retry returned a different batch: %s instead of %s", batch.ID, prior)
+		}
+		batches[submission] = batch.ID
+		if recoveredJobID != "" && recoveredJobID != batch.Outcomes[0].JobID {
+			t.Fatalf("recovered source returned a different job: %s", batch.Outcomes[0].JobID)
+		}
+		recoveredJobID = batch.Outcomes[0].JobID
+	}
+	queued := status(open(), string(StatusQueued))
+	count, err := store.jobs.CountDocuments(ctx, bson.M{"shopid": "shop-a"})
+	if err != nil || count != 1 || queued.JobID != recoveredJobID || queued.SourceVersion != uploaded.SourceVersion {
+		t.Fatalf("recovered versions or number of jobs differ: count=%d, status=%+v, error=%v", count, queued, err)
 	}
 }
 
