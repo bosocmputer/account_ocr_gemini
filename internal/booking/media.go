@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	maxMediaBytes = 12 << 20
-	maxPDFPages   = 200
+	maxMediaBytes       = 12 << 20
+	maxPDFPages         = 200
+	pdfPasswordRequired = "pdf_password_required"
 )
 
 type BlobFetcher struct {
@@ -212,6 +213,10 @@ func pdfCommandError(ctx context.Context, err error) error {
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		return &ProcessingError{Code: "pdf_reader_unavailable"}
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && bytes.Contains(exit.Stderr, []byte("Command Line Error: Incorrect password\n")) {
+		return &ProcessingError{Code: pdfPasswordRequired}
 	}
 	if err != nil {
 		return &ProcessingError{Code: "pdf_unreadable"}

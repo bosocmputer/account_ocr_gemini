@@ -13,6 +13,7 @@ import (
 
 type billRead struct {
 	mixed, unreadable, amountConflict bool
+	pdfPasswordRequired               bool
 	totalReported, whtMultiple        bool
 	vatUnclear, withholdingUnclear    bool
 	whtBase, vatBase, vatExempt       *int64
@@ -23,13 +24,17 @@ type billRead struct {
 }
 
 func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
-	return readBillFromPages(evidence.Source.GroupID, len(evidence.Pages), func(index int) (ExtractedPage, error) {
+	passwordRequired := false
+	bill, facts, err := readBillFromPages(evidence.Source.GroupID, len(evidence.Pages), func(index int) (ExtractedPage, error) {
 		ref := evidence.Pages[index]
+		passwordRequired = passwordRequired || ref.ErrorCode == pdfPasswordRequired
 		if ref.ReadID == "" {
 			return ExtractedPage{}, nil
 		}
 		return s.GetPage(ctx, evidence.Source.ShopID, ref.ReadID)
 	})
+	facts.pdfPasswordRequired = passwordRequired
+	return bill, facts, err
 }
 
 func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedPage, error)) (shopbrain.BookingBill, billRead, error) {

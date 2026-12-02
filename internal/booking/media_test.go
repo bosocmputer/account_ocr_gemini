@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -84,6 +87,64 @@ func TestPDFSplitsIntoIndependentlyReadablePages(t *testing.T) {
 			t.Errorf("subdocument %d has %d pages", n, split.count)
 		}
 		split.close()
+	}
+}
+
+func TestEncryptedPDFRemainsVisibleWithoutCallingOCR(t *testing.T) {
+	for _, utility := range []string{"pdfinfo", "qpdf"} {
+		if _, err := exec.LookPath(utility); err != nil {
+			t.Skipf("%s not installed", utility)
+		}
+	}
+	store, ctx := testStore(t)
+	dir := t.TempDir()
+	plain, locked := filepath.Join(dir, "plain.pdf"), filepath.Join(dir, "locked.pdf")
+	if err := os.WriteFile(plain, testPDF(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(ctx, "qpdf", "--encrypt", "test-password", "owner-password", "256", "--", plain, locked).CombinedOutput(); err != nil {
+		t.Fatalf("generate protected fixture: %v %s", err, out)
+	}
+	pdf, err := os.ReadFile(locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := submitFixture(t, ctx, store, "shop-a", time.Now())
+	reader := EvidenceReader{
+		Store: store, Model: "fixture",
+		Manifest: func(_ context.Context, source Source) (Manifest, error) {
+			return Manifest{Source: source, Pages: []BlobPage{{ID: "locked-file"}}}, nil
+		},
+		Fetch: func(context.Context, string, BlobPage) (Media, error) {
+			return Media{Data: pdf, Type: "application/pdf"}, nil
+		},
+		Extract: func(context.Context, Media) (ExtractedPage, error) {
+			t.Fatal("sent the password-protected PDF to OCR")
+			return ExtractedPage{}, nil
+		},
+	}
+	worker := NewWorker(store, testProcessor{read: reader.Read, draft: (DraftService{Store: store}).Draft})
+	for range 2 {
+		if ran, err := worker.RunOne(ctx, "shop-a"); err != nil || !ran {
+			t.Fatalf("worker stage ran=%v, error=%v", ran, err)
+		}
+	}
+	done, err := store.Get(ctx, "shop-a", job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := store.GetEvidence(ctx, "shop-a", done.EvidenceID)
+	if err != nil || len(evidence.Pages) != 1 || evidence.Pages[0].ErrorCode != "pdf_password_required" || evidence.Pages[0].ReadID != "" {
+		t.Fatalf("expected a visible password issue on the source: %+v, %v", evidence, err)
+	}
+	draft, err := store.GetDraft(ctx, "shop-a", done.DraftID)
+	if err != nil || draft.State != DraftManual || draft.Reason != "pdf_password_required" || draft.Advice.Question == "" {
+		t.Fatalf("draft should explain how to continue with a protected file: %+v, %v", draft, err)
+	}
+	_, err = openMediaPages(ctx, Media{Data: []byte("%PDF-1.7\ninvalid"), Type: "application/pdf"})
+	var failure *ProcessingError
+	if !errors.As(err, &failure) || failure.Code != "pdf_unreadable" {
+		t.Fatalf("damaged PDF should stay distinct from a protected file: %v", err)
 	}
 }
 

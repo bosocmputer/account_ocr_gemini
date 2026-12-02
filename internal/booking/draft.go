@@ -243,6 +243,10 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		return nil
 	case facts.unreadable:
 		draft.State, draft.Reason = DraftManual, "unreadable_source"
+		if facts.pdfPasswordRequired {
+			draft.Reason = pdfPasswordRequired
+			draft.Advice.Question = "เปิดไฟล์ PDF ไม่ได้เพราะต้องใช้รหัสผ่าน กรุณาอัปโหลดสำเนาที่เปิดได้โดยไม่ต้องใช้รหัสผ่าน หรือกรอกบัญชีด้วยตนเอง"
+		}
 		return nil
 	case facts.amountConflict:
 		draft.State, draft.Reason = DraftInformation, "conflicting_amounts"
