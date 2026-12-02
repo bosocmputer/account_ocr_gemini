@@ -146,6 +146,36 @@ func TestDraftGroupsPageHeadersByIdentityRatherThanTaxIDFormatting(t *testing.T)
 	}
 }
 
+func TestDraftGroupsRelatedDocumentsEvenWithoutPrintedNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		mixed               bool
+		action              string
+	}{
+		{"invoice and transfer", "ใบกำกับภาษี", "สลิปโอนเงิน", true, ""},
+		{"certificate and invoice", "หนังสือรับรองหัก ณ ที่จ่าย", "Invoice", true, reviewWithholdingEvidence},
+		{"credit note and transfer", "ใบลดหนี้", "Proof of Payment", true, "review_credit_adjustment"},
+		{"combined receipt title", "ใบเสร็จรับเงิน/ใบกำกับภาษี", "Tax Invoice", false, ""},
+		{"continuation of a certificate", "หนังสือรับรองหัก ณ ที่จ่าย", "หน้าต่อ", false, reviewWithholdingEvidence},
+		{"certificate title on a later page", "หน้าต่อ", "Withholding Tax Certificate", false, reviewWithholdingEvidence},
+		{"same bilingual certificate", "Withholding Tax Certificate", "50 ทวิ", false, reviewWithholdingEvidence},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pages := []ExtractedPage{fixtureExtractedPage(), fixtureExtractedPage()}
+			for i, title := range []string{tc.first, tc.second} {
+				delete(pages[i].Fields, "document_number")
+				pages[i].Fields["document_type"] = Observed{State: ObservationFound, Text: title}
+			}
+			bill, facts, err := readBillFromPages("fixture", len(pages), func(n int) (ExtractedPage, error) {
+				return pages[n], nil
+			})
+			if err != nil || facts.mixed != tc.mixed || relatedAction(bill.DocumentType) != tc.action {
+				t.Fatalf("mixed=%v want %v, type=%q, action want %q, err=%v", facts.mixed, tc.mixed, bill.DocumentType, tc.action, err)
+			}
+		})
+	}
+}
+
 func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
 	advice := &shopbrain.BookingAdvice{
 		Source: shopbrain.BookingNoHistory, Direction: "purchase",

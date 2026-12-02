@@ -70,6 +70,15 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 				facts.mixed = facts.mixed || !samePrintedTaxID(old, value)
 			case "document_date":
 				facts.mixed = facts.mixed || !samePrintedBillDate(old, value)
+			case "document_type":
+				previous, current := groupingDocumentRole(old), groupingDocumentRole(value)
+				if current != "" {
+					if previous == "" {
+						values[name] = value
+					} else if previous != current {
+						facts.mixed = true
+					}
+				}
 			}
 		}
 		for _, name := range []string{"total", "vat", "withholding", "subtotal", "withholding_base",
@@ -110,6 +119,19 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 	facts.payment.Date = bill.Date
 	facts.printedDate = values["document_date"]
 	return bill, facts, nil
+}
+
+func groupingDocumentRole(title string) string {
+	if action := relatedAction(title); action != "" {
+		return action
+	}
+	name := strings.ToLower(title)
+	if strings.Contains(name, "ใบกำกับภาษี") || strings.Contains(name, "ใบแจ้งหนี้") ||
+		strings.Contains(name, "ใบเสร็จรับเงิน") || strings.Contains(name, "invoice") ||
+		strings.Contains(name, "receipt") {
+		return "invoice_or_receipt"
+	}
+	return ""
 }
 
 func thaiDigits(value string) string {
