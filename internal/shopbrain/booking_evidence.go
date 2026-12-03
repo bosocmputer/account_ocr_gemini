@@ -165,7 +165,7 @@ func (b *Brain) abbreviatedTaxHistory(bill BookingBill, date string) []bookingHi
 		// The single debit must represent the cash sale. Another pattern is a
 		// reason to ask for confirmation, even when the chart has a cash code.
 		cash := len(e.lines) == 3 && b.hasSingleCashDebit(e)
-		if !cash || inclusiveHistoryVAT([]entry{e}, bill) == nil {
+		if _, account := b.inclusiveHistoryVAT([]entry{e}, bill); !cash || account == "" {
 			return nil
 		}
 		if len(history.entries) > 0 && e.shape.fullKey() != history.entries[0].shape.fullKey() {
@@ -193,32 +193,48 @@ func (b *Brain) hasSingleCashDebit(e entry) bool {
 	return strings.Contains(normalizeName(b.chart[debit].Name), normalizeName("เงินสดในมือ"))
 }
 
-func inclusiveHistoryVAT(entries []entry, bill BookingBill) *int64 {
+func (b *Brain) inclusiveHistoryVAT(entries []entry, bill BookingBill) (*int64, string) {
 	if bill.TotalSatang <= 0 || bill.SubtotalSatang != nil || (bill.WHTSatang != nil && *bill.WHTSatang != 0) {
-		return nil
+		return nil, ""
 	}
 	rate := 0.0
+	account := ""
 	for _, e := range entries {
 		if len(e.j.Vats) != 1 || len(e.j.Taxes) != 0 || e.shape.VAT == nil || e.shape.WHT != nil {
-			return nil
+			return nil, ""
 		}
 		row := e.j.Vats[0]
 		if !(row.VatRate > 0 && row.VatRate <= 100) || row.ExceptVat != 0 || row.VatAmount <= 0 ||
-			(rate != 0 && rate != row.VatRate) || historyTaxAccount(e, "vat") == "" {
-			return nil
+			(rate != 0 && rate != row.VatRate) {
+			return nil, ""
 		}
 		gross := satang(e.total)
 		expected := int64(math.Round(float64(gross) * row.VatRate / (100 + row.VatRate)))
 		if diff := satang(row.VatAmount) - expected; gross <= 0 || diff < -1 || diff > 1 {
-			return nil
+			return nil, ""
 		}
+		var match string
+		for _, line := range e.lines {
+			name := normalizeName(b.chart[line.code].Name)
+			diff := satang(line.amount) - satang(row.VatAmount)
+			if line.side == "C" && strings.Contains(name, normalizeName("ภาษีขาย")) && diff >= -1 && diff <= 1 {
+				if match != "" {
+					return nil, ""
+				}
+				match = line.code
+			}
+		}
+		if match == "" || (account != "" && account != match) {
+			return nil, ""
+		}
+		account = match
 		rate = row.VatRate
 	}
 	amount := int64(math.Round(float64(bill.TotalSatang) * rate / (100 + rate)))
 	if amount <= 0 || amount >= bill.TotalSatang {
-		return nil
+		return nil, ""
 	}
-	return &amount
+	return &amount, account
 }
 
 func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyName string) []bookingHistory {
@@ -288,7 +304,14 @@ func (b *Brain) applyBookingHistory(answer *BookingAdvice, bill BookingBill, way
 		answer.DocFormat, answer.BookCode = b.historyDocumentCodes(entries)
 		rule := historyRule(entries)
 		if answer.Direction == "sale" && bill.VATSatang == nil && abbreviatedTaxInvoice(bill.DocumentType) && len(entries) >= 2 {
-			if estimated := inclusiveHistoryVAT(entries, bill); estimated != nil {
+			if estimated, account := b.inclusiveHistoryVAT(entries, bill); estimated != nil {
+				for i := range rule.Lines {
+					if rule.Lines[i].AccountCode == account && rule.Lines[i].Side == "C" {
+						rule.Lines[i].Basis = "vat"
+					} else if rule.Lines[i].Basis == "vat" {
+						rule.Lines[i].Basis = ""
+					}
+				}
 				bill.VATSatang = estimated
 				answer.EstimatedVAT = estimated
 				answer.Warnings = append(answer.Warnings, "ยอดรวมมี VAT คำนวณภาษีขายจากอัตราในรายการอ้างอิง กรุณาตรวจยอดก่อนบันทึก")

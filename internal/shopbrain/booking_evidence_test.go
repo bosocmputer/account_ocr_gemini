@@ -231,6 +231,7 @@ func TestAbbreviatedSaleReceiptUsesConsistentShopVATOnly(t *testing.T) {
 	}
 	second := first
 	second.GuidFixed, second.DocNo, second.DocDate, second.DocumentRef = "second", "RV02", day(2), "second-image"
+	second.Vats = []rawVat{{VatRate: 7, VatBase: 100, VatAmount: 6.99}}
 	bill := BookingBill{GroupID: "current-image", Date: dateText(day(3)), DocumentType: "ใบเสร็จรับเงิน/ใบกำกับภาษีอย่างย่อ",
 		SellerName: m.Shop.Name, SellerTaxID: m.Shop.TaxID, Description: "อะไหล่", Payment: "เงินสด", TotalSatang: 70000}
 	advice := Build(m, []Journal{first, second}, nil, 0, mechanicsOptions(day(10))).AdviseBooking(bill, nil)
