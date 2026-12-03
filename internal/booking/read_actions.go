@@ -52,7 +52,7 @@ func canRetryDraft(job Job) bool {
 	}
 	switch job.Events[len(job.Events)-1].Reason {
 	case "posting_chart_unavailable", "shop_knowledge_unavailable", "draft_store_unavailable", "stage_timeout", "attempt_limit",
-		"gemini_unavailable", "gemini_credentials_invalid", "provider_rate_limited", "provider_incomplete_output", "provider_invalid_output":
+		"gemini_unavailable", "gemini_credentials_invalid", "gemini_model_unavailable", "provider_rate_limited", "provider_incomplete_output", "provider_invalid_output":
 		return true
 	default:
 		return false

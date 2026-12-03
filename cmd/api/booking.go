@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -30,8 +31,9 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		return noop
 	}
 	host := strings.TrimSpace(os.Getenv("BOOKING_BLOB_HOST"))
+	model := cmp.Or(strings.TrimSpace(os.Getenv("BOOKING_OCR_MODEL_NAME")), configs.OCR_MODEL_NAME)
 	if host == "" || configs.BRAIN_MONGO_URI == "" || configs.MAIN_API_URL == "" || configs.GEMINI_API_KEY == "" ||
-		configs.OCR_MODEL_NAME == "" || knowledge == nil {
+		model == "" || knowledge == nil {
 		slog.Warn("booking_configuration_missing")
 		return noop
 	}
@@ -58,7 +60,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		slog.Warn("booking_ocr_store_unavailable")
 		return noop
 	}
-	ocr, err := booking.NewGeminiOCR(ctx, configs.GEMINI_API_KEY, configs.OCR_MODEL_NAME)
+	ocr, err := booking.NewGeminiOCR(ctx, configs.GEMINI_API_KEY, model)
 	if err != nil {
 		stop()
 		disconnect()
@@ -76,7 +78,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 	catalog := booking.NewCatalog(storage.GetMongoDB().Collection(configs.DOCUMENT_IMAGE_GROUP_COLLECTION), host)
 	fetcher := booking.NewBlobFetcher(catalog)
 	reader := &booking.EvidenceReader{
-		Store: store, Model: configs.OCR_MODEL_NAME, Manifest: catalog.Get, Fetch: fetcher.Fetch, Extract: ocr.Extract,
+		Store: store, Model: model, Manifest: catalog.Get, Fetch: fetcher.Fetch, Extract: ocr.Extract,
 	}
 	drafts := &booking.DraftService{
 		Store: store, LoadAccounts: shopbrain.LoadBookingAccounts, LoadSelectedAccounts: shopbrain.LoadSelectedBookingAccounts, Fallback: ocr.ProposeBooking,

@@ -239,6 +239,8 @@ func geminiReadError(err error) error {
 			return &ProcessingError{Code: "provider_rate_limited", Retryable: true}
 		case provider.Code == http.StatusUnauthorized || provider.Code == http.StatusForbidden:
 			return &ProcessingError{Code: "gemini_credentials_invalid", Retryable: true}
+		case provider.Code == http.StatusNotFound:
+			return &ProcessingError{Code: "gemini_model_unavailable", Retryable: true}
 		case provider.Code >= 500:
 			return &ProcessingError{Code: "gemini_unavailable", Retryable: true}
 		default:

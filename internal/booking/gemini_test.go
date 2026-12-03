@@ -37,6 +37,15 @@ func TestGeminiIdentifiesInvalidKeyWithoutCheckpointingAnUnreadablePage(t *testi
 	}
 }
 
+func TestUnavailableGeminiModelDoesNotBecomeAnUnreadablePage(t *testing.T) {
+	failure := geminiReadError(&googleapi.Error{Code: http.StatusNotFound})
+	pages, err := evidenceFileIssue(PageRef{FileID: "fixture"}, failure)
+	var processing *ProcessingError
+	if len(pages) != 0 || !errors.As(err, &processing) || processing.Code != "gemini_model_unavailable" || !processing.Retryable {
+		t.Fatalf("unavailable Gemini model became an unreadable source: %+v, %v", pages, err)
+	}
+}
+
 func TestGeminiOCRUsesStructuredFactsAndReportsProviderLimits(t *testing.T) {
 	expected := fixtureExtractedPage()
 	modelOutput, err := json.Marshal(struct {
