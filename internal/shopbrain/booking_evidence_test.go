@@ -1,6 +1,42 @@
 package shopbrain
 
-import "testing"
+import (
+	"fmt"
+	"slices"
+	"testing"
+)
+
+func TestBookingCandidatesKeepOperatingExpensesAmongCashAndTaxAccounts(t *testing.T) {
+	main := true
+	accounts := []Account{
+		{Code: "cash", Name: "เงินสดในมือ", Category: 1},
+		{Code: "payables", Name: "เจ้าหนี้การค้า", Category: 2},
+		{Code: "tax-payable", Name: "ภาษีหัก ณ ที่จ่ายค้างจ่าย", Category: 2},
+	}
+	for i := range 35 {
+		accounts = append(accounts, Account{Code: fmt.Sprintf("bank-%d", i), Name: "เงินฝากธนาคาร", Category: 1})
+	}
+	for i := range 15 {
+		accounts = append(accounts, Account{Code: fmt.Sprintf("expense-%d", i), Name: "ค่าเดินทาง", Category: 5})
+	}
+	accounts = append(accounts,
+		Account{Code: "supplies", Name: "ค่าวัสดุสิ้นเปลืองสำนักงาน", Category: 5},
+		Account{Code: "services", Name: "ค่าบริการอื่น", Category: 5},
+		Account{Code: "header", Name: "กระดาษ", Category: 5, IsMain: &main},
+	)
+	wht := int64(6000)
+	for _, tc := range []struct {
+		desc, want string
+	}{{"กระดาษ A4 10 รีม", "supplies"}, {"ค่าบริการจัดเอกสาร", "services"}} {
+		got := BookingChartCandidates(accounts, BookingBill{Description: tc.desc, WHTSatang: &wht}, "purchase")
+		contains := func(code string) bool {
+			return slices.ContainsFunc(got, func(row CodeName) bool { return row.Code == code })
+		}
+		if len(got) != 30 || !contains(tc.want) || !contains("cash") || !contains("payables") || !contains("tax-payable") || contains("header") {
+			t.Fatalf("unbalanced shortlist for %q: %+v", tc.desc, got)
+		}
+	}
+}
 
 func bookingBillFixture() BookingBill {
 	vat := int64(700)

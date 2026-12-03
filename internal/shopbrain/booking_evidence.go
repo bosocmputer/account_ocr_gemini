@@ -373,10 +373,15 @@ func bookingDescription(text string) string {
 
 // BookingChartCandidates limits fallback proposals to relevant posting accounts.
 func BookingChartCandidates(accounts []Account, bill BookingBill, direction string) []CodeName {
+	const (
+		candidateLimit = 30
+		operatingLimit = 10
+	)
 	description := normalizeDescription(bill.Description)
 	type candidate struct {
 		CodeName
-		score int
+		score     int
+		operating bool
 	}
 	rows := make([]candidate, 0, len(accounts))
 	for _, a := range accounts {
@@ -396,12 +401,49 @@ func BookingChartCandidates(accounts []Account, bill BookingBill, direction stri
 		if direction == "sale" && strings.Contains(a.Name, "รายได้") || direction == "purchase" && strings.Contains(a.Name, "ค่า") {
 			score++
 		}
-		rows = append(rows, candidate{CodeName: CodeName{Code: a.Code, Name: a.Name}, score: score})
+		if strings.Contains(name, "เงินสดในมือ") ||
+			direction == "purchase" && strings.Contains(name, "เจ้าหนี้การค้า") ||
+			direction == "sale" && strings.Contains(name, "ลูกหนี้การค้า") {
+			score++
+		}
+		if bill.WHTSatang != nil && *bill.WHTSatang > 0 && strings.Contains(name, "หัก ณ ที่จ่าย") &&
+			(direction == "purchase" && a.Category == 2 || direction == "sale" && a.Category == 1) {
+			score += 3
+		}
+		operating := (direction == "purchase" && a.Category == 5 || direction == "sale" && a.Category == 4) &&
+			!strings.Contains(name, "ภาษี")
+		// Bill descriptions can name the item or service while the chart uses a broader expense name.
+		if operating && direction == "purchase" &&
+			(strings.Contains(description, "กระดาษ") &&
+				(strings.Contains(name, "วัสดุสิ้นเปลืองสำนักงาน") || strings.Contains(name, "วัสดุสำนักงาน") || strings.Contains(name, "เครื่องเขียน")) ||
+				strings.Contains(description, "ค่าบริการ") &&
+					(strings.Contains(name, "ค่าบริการอื่น") || strings.Contains(name, "ค่าบริการทั่วไป"))) {
+			score += 3
+		}
+		rows = append(rows, candidate{CodeName: CodeName{Code: a.Code, Name: a.Name}, score: score, operating: operating})
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].score > rows[j].score })
-	out := make([]CodeName, 0, min(30, len(rows)))
-	for _, a := range rows[:min(30, len(rows))] {
+	out := make([]CodeName, 0, min(candidateLimit, len(rows)))
+	selected := make(map[string]bool, cap(out))
+	// Reserve room for revenue or expenses when a chart has many tax and settlement accounts.
+	for _, a := range rows {
+		if a.operating && !selected[a.Code] {
+			out = append(out, a.CodeName)
+			selected[a.Code] = true
+			if len(out) == operatingLimit {
+				break
+			}
+		}
+	}
+	for _, a := range rows {
+		if len(out) == candidateLimit {
+			break
+		}
+		if selected[a.Code] {
+			continue
+		}
 		out = append(out, a.CodeName)
+		selected[a.Code] = true
 	}
 	return out
 }
