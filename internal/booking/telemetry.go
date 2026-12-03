@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/google/generative-ai-go/genai"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -78,6 +79,31 @@ func (s *Store) logIntake(ctx context.Context, origin JobOrigin, outcome Outcome
 }
 
 type workerJobKey struct{}
+
+func (ocr *GeminiOCR) logProposalUsage(ctx context.Context, usage *genai.UsageMetadata) {
+	if ocr.Logger == nil {
+		return
+	}
+	job, ok := ctx.Value(workerJobKey{}).(Job)
+	if !ok {
+		return
+	}
+	fields := append(bookingJobAttributes(job),
+		slog.String("stage", string(job.Stage)),
+		slog.Int64("attempt", job.Attempt),
+		slog.String("model", ocr.model),
+		slog.Bool("usage_recorded", usage != nil),
+	)
+	if usage != nil {
+		fields = append(fields,
+			slog.Int("input_tokens", int(usage.PromptTokenCount)),
+			slog.Int("cached_input_tokens", int(usage.CachedContentTokenCount)),
+			slog.Int("output_tokens", int(usage.CandidatesTokenCount)),
+			slog.Int("total_tokens", int(usage.TotalTokenCount)),
+		)
+	}
+	ocr.Logger.LogAttrs(ctx, slog.LevelInfo, "booking_gemini_proposal", appendTraceLogFields(fields, ctx, job)...)
+}
 
 func (s *Store) logPageUsage(ctx context.Context, reused bool, read ExtractedPage) {
 	s.Instrumentation.pageObserved(ctx, reused)

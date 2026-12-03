@@ -1,10 +1,12 @@
 package booking
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,6 +110,10 @@ func TestGeminiOCRUsesStructuredFactsAndReportsProviderLimits(t *testing.T) {
 func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(body), "rate-limit-fixture") {
+			http.Error(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, http.StatusTooManyRequests)
+			return
+		}
 		for _, expected := range []string{"account_code", "amount_satang", "เครื่องใช้", "500", "200"} {
 			if !strings.Contains(string(body), expected) {
 				t.Errorf("missing %q in the proposal request", expected)
@@ -122,7 +128,7 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 			"candidates": []any{map[string]any{
 				"content": map[string]any{"parts": []any{map[string]any{"text": lines}}}, "finishReason": "STOP",
 			}},
-			"usageMetadata": map[string]int{"promptTokenCount": 100, "candidatesTokenCount": 40, "totalTokenCount": 152},
+			"usageMetadata": map[string]int{"promptTokenCount": 100, "cachedContentTokenCount": 10, "candidatesTokenCount": 40, "totalTokenCount": 152},
 		})
 	}))
 	defer server.Close()
@@ -131,7 +137,7 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 		t.Fatal(err)
 	}
 	defer client.Close()
-	ctx := context.Background()
+	ctx := context.WithValue(t.Context(), workerJobKey{}, Job{ID: "job-fixture", Stage: StageDraft, Attempt: 2})
 	reader := sdkmetric.NewManualReader()
 	metrics := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	defer metrics.Shutdown(ctx)
@@ -139,7 +145,9 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	gemini := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil }, Instrumentation: i}
+	var logs bytes.Buffer
+	gemini := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil },
+		Instrumentation: i, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
 	bill := shopbrain.BookingBill{Number: "secret-tax-id", SellerTaxID: "secret-tax-id", Description: "เครื่องใช้", TotalSatang: 10700}
 	advice := shopbrain.BookingAdvice{Direction: "purchase", Candidates: []shopbrain.CodeName{{Code: "500", Name: "อุปกรณ์"}, {Code: "200", Name: "เจ้าหนี้"}}}
 	proposed, err := gemini.ProposeBooking(ctx, bill, advice)
@@ -164,6 +172,30 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 	}
 	if len(tokens) != 3 || tokens["propose_booking/input"] != 100 || tokens["propose_booking/output"] != 40 || tokens["propose_booking/total"] != 152 {
 		t.Fatalf("unexpected token counters: %v", tokens)
+	}
+
+	bill.Description = "rate-limit-fixture"
+	if _, err := gemini.ProposeBooking(ctx, bill, advice); err == nil {
+		t.Fatal("the provider rate-limit error was lost")
+	}
+	if strings.Contains(logs.String(), "เครื่องใช้") || strings.Contains(logs.String(), "secret-tax-id") || strings.Contains(logs.String(), bill.Description) {
+		t.Fatal("proposal telemetry contained document data")
+	}
+	var success, failure map[string]any
+	decoder := json.NewDecoder(&logs)
+	if decoder.Decode(&success) != nil || decoder.Decode(&failure) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		t.Fatal("expected one usage event per provider call")
+	}
+	for _, event := range []map[string]any{success, failure} {
+		if event["msg"] != "booking_gemini_proposal" || event["job_id"] != "job-fixture" ||
+			event["stage"] != string(StageDraft) || event["attempt"] != float64(2) || event["model"] != "test-model" {
+			t.Fatalf("proposal event lacks correlation: %+v", event)
+		}
+	}
+	if success["usage_recorded"] != true || success["input_tokens"] != float64(100) || success["cached_input_tokens"] != float64(10) ||
+		success["output_tokens"] != float64(40) || success["total_tokens"] != float64(152) ||
+		failure["usage_recorded"] != false || failure["total_tokens"] != nil {
+		t.Fatalf("unexpected usage events: %+v %+v", success, failure)
 	}
 }
 

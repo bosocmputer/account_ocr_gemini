@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type GeminiOCR struct {
 	model           string
 	wait            func(context.Context) error
 	Instrumentation *Instrumentation
+	Logger          *slog.Logger
 }
 
 const (
@@ -160,6 +162,9 @@ func (ocr *GeminiOCR) requestJSON(ctx context.Context, operation, instructions s
 	var usage *genai.UsageMetadata
 	if res != nil {
 		usage = res.UsageMetadata
+	}
+	if operation == geminiProposalOperation {
+		ocr.logProposalUsage(ctx, usage)
 	}
 	if usage != nil {
 		ocr.Instrumentation.providerUsage(ctx, operation, usage.PromptTokenCount, usage.CandidatesTokenCount, usage.TotalTokenCount)

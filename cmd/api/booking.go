@@ -67,6 +67,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		slog.Warn("booking_ocr_provider_unavailable")
 		return noop
 	}
+	ocr.Logger = store.Logger
 	providers, telemetryErr := newBookingTelemetryProviders(setup)
 	if telemetryErr == nil && providers != nil {
 		store.Instrumentation, telemetryErr = booking.NewInstrumentation(providers.tracer, providers.meter)
