@@ -1,10 +1,46 @@
 package shopbrain
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"slices"
 	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
+
+func TestBookingChartLoadsAccountCategoriesFromMongo(t *testing.T) {
+	uri := os.Getenv("SHOPBRAIN_TEST_MONGO_URI")
+	if uri == "" {
+		t.Skip("SHOPBRAIN_TEST_MONGO_URI not set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	store := NewMongoFeedback(uri, "shopbrain_test_"+primitive.NewObjectID().Hex())
+	db, err := store.database(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Drop(context.Background()) })
+	collection := db.Collection("chartofaccounts")
+	if _, err := collection.InsertMany(ctx, []any{
+		bson.M{"shopid": "shop-a", "accountcode": "cash", "accountname": "เงินสดในมือ", "accountcategory": 1},
+		bson.M{"shopid": "shop-a", "accountcode": "supplies", "accountname": "วัสดุสำนักงาน", "accountcategory": 5},
+		bson.M{"shopid": "shop-b", "accountcode": "foreign", "accountname": "วัสดุสำนักงาน", "accountcategory": 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := loadBookingAccounts(ctx, collection, shopFilter("shop-a"))
+	if err != nil || len(accounts) != 2 {
+		t.Fatalf("load shop chart: %+v %v", accounts, err)
+	}
+	if !slices.ContainsFunc(accounts, func(a Account) bool { return a.Code == "supplies" && a.Category == 5 }) {
+		t.Fatalf("posting chart dropped account category: %+v", accounts)
+	}
+}
 
 func TestBookingCandidatesKeepOperatingExpensesAmongCashAndTaxAccounts(t *testing.T) {
 	main := true
