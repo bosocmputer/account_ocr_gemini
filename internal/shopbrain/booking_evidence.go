@@ -1,6 +1,7 @@
 package shopbrain
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -51,21 +52,22 @@ type BookingOption struct {
 }
 
 type BookingAdvice struct {
-	Source     string             `bson:"source" json:"source"`
-	Direction  string             `bson:"direction,omitempty" json:"direction,omitempty"`
-	Date       string             `bson:"date,omitempty" json:"date,omitempty"`
-	PartyCode  string             `bson:"party_code,omitempty" json:"party_code,omitempty"`
-	DocFormat  string             `bson:"docformat,omitempty" json:"docformat,omitempty"`
-	BookCode   string             `bson:"bookcode,omitempty" json:"bookcode,omitempty"`
-	Question   string             `bson:"question,omitempty" json:"question,omitempty"`
-	Warnings   []string           `bson:"warnings,omitempty" json:"warnings,omitempty"`
-	Lines      []BookingLine      `bson:"lines,omitempty" json:"lines,omitempty"`
-	Refs       []BookingReference `bson:"refs,omitempty" json:"refs,omitempty"`
-	Rules      []BookingRuleRef   `bson:"rules,omitempty" json:"rules,omitempty"`
-	Options    []BookingOption    `bson:"options,omitempty" json:"options,omitempty"`
-	VAT        *VatInfo           `bson:"vat,omitempty" json:"vat,omitempty"`
-	WHT        *WhtInfo           `bson:"wht,omitempty" json:"wht,omitempty"`
-	Candidates []CodeName         `bson:"-" json:"-"`
+	Source       string             `bson:"source" json:"source"`
+	Direction    string             `bson:"direction,omitempty" json:"direction,omitempty"`
+	Date         string             `bson:"date,omitempty" json:"date,omitempty"`
+	PartyCode    string             `bson:"party_code,omitempty" json:"party_code,omitempty"`
+	DocFormat    string             `bson:"docformat,omitempty" json:"docformat,omitempty"`
+	BookCode     string             `bson:"bookcode,omitempty" json:"bookcode,omitempty"`
+	Question     string             `bson:"question,omitempty" json:"question,omitempty"`
+	Warnings     []string           `bson:"warnings,omitempty" json:"warnings,omitempty"`
+	Lines        []BookingLine      `bson:"lines,omitempty" json:"lines,omitempty"`
+	Refs         []BookingReference `bson:"refs,omitempty" json:"refs,omitempty"`
+	Rules        []BookingRuleRef   `bson:"rules,omitempty" json:"rules,omitempty"`
+	Options      []BookingOption    `bson:"options,omitempty" json:"options,omitempty"`
+	VAT          *VatInfo           `bson:"vat,omitempty" json:"vat,omitempty"`
+	WHT          *WhtInfo           `bson:"wht,omitempty" json:"wht,omitempty"`
+	EstimatedVAT *int64             `bson:"estimated_vat_satang,omitempty" json:"estimated_vat_satang,omitempty"`
+	Candidates   []CodeName         `bson:"-" json:"-"`
 }
 
 // AdviseBooking finds rules and comparable journal references without
@@ -103,7 +105,15 @@ func (b *Brain) AdviseBooking(bill BookingBill, items []KnowledgeItem) BookingAd
 		}
 	} else {
 		history := b.comparableHistory(bill, basis, kind.Counterparty.Name)
+		inclusiveReceipt := kind.Direction == "sale" && bill.VATSatang == nil && abbreviatedTaxInvoice(bill.DocumentType)
+		if inclusiveReceipt && len(history) == 0 && kind.Counterparty.Name == "" && kind.Counterparty.TaxID == "" {
+			history = b.abbreviatedTaxHistory(bill, answer.Date)
+		}
 		b.applyBookingHistory(&answer, bill, history)
+		if inclusiveReceipt && answer.Source == BookingNoHistory {
+			answer.Source = BookingMissing
+			answer.Question = "ใบกำกับภาษีอย่างย่อรวม VAT ไว้ในราคา กรุณาตรวจอัตราภาษีและแยกยอดขายกับภาษีขาย"
+		}
 	}
 	if len(answer.Lines) > 0 {
 		b.remapBooking(&answer, items)
@@ -131,6 +141,84 @@ func (b *Brain) bookingDocFormat(label string) string {
 
 type bookingHistory struct {
 	entries []entry
+}
+
+func abbreviatedTaxInvoice(label string) bool {
+	return strings.Contains(normalizeName(label), normalizeName("ใบกำกับภาษีอย่างย่อ"))
+}
+
+func (b *Brain) abbreviatedTaxHistory(bill BookingBill, date string) []bookingHistory {
+	payment := paymentKind(bill.Payment)
+	if payment == "outstanding" || strings.Contains(bill.Payment, "โอน") || strings.Contains(bill.Payment, "บัตร") {
+		return nil
+	}
+	var history bookingHistory
+	seen := make(map[string]bool)
+	for i := len(b.entries) - 1; i >= 0; i-- {
+		e := b.entries[i]
+		description := strings.TrimSpace(e.j.AccountDescription)
+		if e.j.GuidFixed == "" || seen[e.j.GuidFixed] || e.j.DocumentRef == "" || e.j.DocumentRef == bill.GroupID || e.src == SourceStatement ||
+			e.j.DocDate.IsZero() || dateText(e.j.DocDate) > date || e.party.Kind != "debtor" ||
+			(description != "อย่างย่อ" && !abbreviatedTaxInvoice(description)) {
+			continue
+		}
+		// The single debit must represent the cash sale. Another pattern is a
+		// reason to ask for confirmation, even when the chart has a cash code.
+		cash := len(e.lines) == 3 && b.hasSingleCashDebit(e)
+		if !cash || inclusiveHistoryVAT([]entry{e}, bill) == nil {
+			return nil
+		}
+		if len(history.entries) > 0 && e.shape.fullKey() != history.entries[0].shape.fullKey() {
+			return nil
+		}
+		seen[e.j.GuidFixed] = true
+		history.entries = append(history.entries, e)
+	}
+	if len(history.entries) < 2 {
+		return nil
+	}
+	return []bookingHistory{history}
+}
+
+func (b *Brain) hasSingleCashDebit(e entry) bool {
+	debit := ""
+	for _, line := range e.lines {
+		if line.side == "D" {
+			if debit != "" {
+				return false
+			}
+			debit = line.code
+		}
+	}
+	return strings.Contains(normalizeName(b.chart[debit].Name), normalizeName("เงินสดในมือ"))
+}
+
+func inclusiveHistoryVAT(entries []entry, bill BookingBill) *int64 {
+	if bill.TotalSatang <= 0 || bill.SubtotalSatang != nil || (bill.WHTSatang != nil && *bill.WHTSatang != 0) {
+		return nil
+	}
+	rate := 0.0
+	for _, e := range entries {
+		if len(e.j.Vats) != 1 || len(e.j.Taxes) != 0 || e.shape.VAT == nil || e.shape.WHT != nil {
+			return nil
+		}
+		row := e.j.Vats[0]
+		if !(row.VatRate > 0 && row.VatRate <= 100) || row.ExceptVat != 0 || row.VatAmount <= 0 ||
+			(rate != 0 && rate != row.VatRate) || historyTaxAccount(e, "vat") == "" {
+			return nil
+		}
+		gross := satang(e.total)
+		expected := int64(math.Round(float64(gross) * row.VatRate / (100 + row.VatRate)))
+		if diff := satang(row.VatAmount) - expected; gross <= 0 || diff < -1 || diff > 1 {
+			return nil
+		}
+		rate = row.VatRate
+	}
+	amount := int64(math.Round(float64(bill.TotalSatang) * rate / (100 + rate)))
+	if amount <= 0 || amount >= bill.TotalSatang {
+		return nil
+	}
+	return &amount
 }
 
 func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyName string) []bookingHistory {
@@ -198,7 +286,15 @@ func (b *Brain) applyBookingHistory(answer *BookingAdvice, bill BookingBill, way
 		answer.Source, answer.Refs = BookingHistory, bookingReferences(entries)
 		answer.VAT, answer.WHT = entries[0].shape.VAT, entries[0].shape.WHT
 		answer.DocFormat, answer.BookCode = b.historyDocumentCodes(entries)
-		answer.Lines = b.bookingLines(historyRule(entries), bill)
+		rule := historyRule(entries)
+		if answer.Direction == "sale" && bill.VATSatang == nil && abbreviatedTaxInvoice(bill.DocumentType) && len(entries) >= 2 {
+			if estimated := inclusiveHistoryVAT(entries, bill); estimated != nil {
+				bill.VATSatang = estimated
+				answer.EstimatedVAT = estimated
+				answer.Warnings = append(answer.Warnings, "ยอดรวมมี VAT คำนวณภาษีขายจากอัตราในรายการอ้างอิง กรุณาตรวจยอดก่อนบันทึก")
+			}
+		}
+		answer.Lines = b.bookingLines(rule, bill)
 	default:
 		answer.Source = BookingConflict
 		answer.Question = "รายการอ้างอิงลงบัญชีหลายแบบ กรุณายืนยันวิธีชำระหรือเลือกตัวอย่างที่ตรงกับเอกสาร"

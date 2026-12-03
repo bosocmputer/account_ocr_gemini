@@ -216,6 +216,49 @@ func TestBookingAdviceNeverInfersMissingTaxFromHistory(t *testing.T) {
 	}
 }
 
+func TestAbbreviatedSaleReceiptUsesConsistentShopVATOnly(t *testing.T) {
+	m, _, _ := fixture()
+	m.Accounts = []Account{
+		{Code: "cash", Name: "เงินสดในมือ"},
+		{Code: "sales", Name: "รายได้จากการขาย"},
+		{Code: "vat", Name: "ภาษีขาย"},
+	}
+	first := Journal{
+		GuidFixed: "first", DocNo: "RV01", DocDate: day(1), DocumentRef: "other-image",
+		AccountDescription: "อย่างย่อ", DebtAccountType: 0, Debtor: &rawParty{Code: "walk-in"},
+		Details: []rawDetail{{AccountCode: "cash", Debit: 107}, {AccountCode: "sales", Credit: 100}, {AccountCode: "vat", Credit: 7}},
+		Vats:    []rawVat{{VatRate: 7, VatBase: 100, VatAmount: 7}},
+	}
+	second := first
+	second.GuidFixed, second.DocNo, second.DocDate, second.DocumentRef = "second", "RV02", day(2), "second-image"
+	bill := BookingBill{GroupID: "current-image", Date: dateText(day(3)), DocumentType: "ใบเสร็จรับเงิน/ใบกำกับภาษีอย่างย่อ",
+		SellerName: m.Shop.Name, SellerTaxID: m.Shop.TaxID, Description: "อะไหล่", Payment: "เงินสด", TotalSatang: 70000}
+	advice := Build(m, []Journal{first, second}, nil, 0, mechanicsOptions(day(10))).AdviseBooking(bill, nil)
+	if advice.Source != BookingHistory || len(advice.Refs) != 2 || advice.EstimatedVAT == nil || *advice.EstimatedVAT != 4579 ||
+		!hasBookingAccount(advice.Lines, "cash", 70000) || !hasBookingAccount(advice.Lines, "sales", 65421) || !hasBookingAccount(advice.Lines, "vat", 4579) {
+		t.Fatalf("abbreviated receipt ignored the shop's recorded inclusive VAT: %+v", advice)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*BookingBill, *Journal)
+	}{
+		{"payment differs", func(b *BookingBill, _ *Journal) { b.Payment = "โอนเงิน" }},
+		{"different tax rate", func(_ *BookingBill, j *Journal) {
+			j.Vats = []rawVat{{VatRate: 5, VatBase: 100, VatAmount: 5}}
+		}},
+		{"same image not a reference", func(b *BookingBill, j *Journal) { j.DocumentRef = b.GroupID }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input, journal := bill, second
+			tc.change(&input, &journal)
+			got := Build(m, []Journal{first, journal}, nil, 0, mechanicsOptions(day(10))).AdviseBooking(input, nil)
+			if got.Source != BookingMissing || got.EstimatedVAT != nil || len(got.Lines) != 0 {
+				t.Fatalf("weak evidence was used for an inclusive VAT estimate: %+v", got)
+			}
+		})
+	}
+}
+
 func hasBookingAccount(lines []BookingLine, code string, satang int64) bool {
 	for _, line := range lines {
 		if line.Code == code && line.AmountSatang == satang {
