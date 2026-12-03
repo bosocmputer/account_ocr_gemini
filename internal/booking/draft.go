@@ -297,7 +297,7 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		if err != nil {
 			return err
 		}
-		applyFallback(&advice, lines, bill.TotalSatang)
+		applyFallback(&advice, lines, bill)
 	}
 	var invalidAccounts []string
 	if s.LoadSelectedAccounts != nil && len(advice.Lines) > 0 && (advice.Source == shopbrain.BookingRule || advice.Source == shopbrain.BookingHistory) {
@@ -431,14 +431,15 @@ func taxMatches(tax TaxReview, rate float64) bool {
 	return diff >= -1 && diff <= 1
 }
 
-func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLine, total int64) bool {
-	if !balancedLines(lines, total) {
+func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLine, bill shopbrain.BookingBill) bool {
+	if !balancedLines(lines, bill.TotalSatang) {
 		return false
 	}
 	chart := make(map[string]string, len(advice.Candidates))
 	for _, account := range advice.Candidates {
 		chart[account.Code] = account.Name
 	}
+	var proposedVAT int64
 	differentAccount := false
 	for i := range lines {
 		name, ok := chart[lines[i].Code]
@@ -447,8 +448,16 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 		}
 		lines[i].Name = name
 		differentAccount = differentAccount || lines[i].Code != lines[0].Code
+		taxName := strings.ReplaceAll(name, " ", "")
+		if (strings.Contains(taxName, "ภาษีซื้อ") || strings.Contains(taxName, "ภาษีขาย")) &&
+			!strings.Contains(taxName, "ต้องห้าม") && !strings.Contains(taxName, "ขอคืนไม่ได้") {
+			if lines[i].AmountSatang > observedSatang(bill.VATSatang)-proposedVAT {
+				return false
+			}
+			proposedVAT += lines[i].AmountSatang
+		}
 	}
-	if !differentAccount {
+	if !differentAccount || proposedVAT != 0 && proposedVAT != observedSatang(bill.VATSatang) {
 		return false
 	}
 	advice.Source, advice.Lines = DraftAI, lines

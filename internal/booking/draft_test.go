@@ -196,7 +196,7 @@ func TestColdStartFallbackRejectsUnknownOrUnbalancedAccounts(t *testing.T) {
 		valid := applyFallback(&result, []shopbrain.BookingLine{
 			{Code: "500", Side: "D", AmountSatang: 10700},
 			{Code: test.code, Side: "C", AmountSatang: test.amount},
-		}, 10700)
+		}, shopbrain.BookingBill{TotalSatang: 10700})
 		if valid != test.valid || len(result.Refs) != 0 || (!test.valid && len(result.Lines) != 0) {
 			t.Fatalf("invalid model output could reach draft: %+v %+v", test, result)
 		}
@@ -220,6 +220,43 @@ func TestColdStartWithoutEnoughPostingAccountsExplainsWhatToAdd(t *testing.T) {
 	err := d.decide(context.Background(), &draft, shopbrain.BookingBill{TotalSatang: 10700}, billRead{})
 	if err != nil || draft.State != DraftInformation || draft.Reason != "posting_accounts_missing" || draft.Advice.Question == "" || len(draft.Advice.Refs) != 0 {
 		t.Fatalf("expected a specific request to complete the chart of accounts: %+v %v", draft, err)
+	}
+}
+
+func TestColdStartFallbackCannotTreatSaleTotalAsUnobservedVAT(t *testing.T) {
+	vat := int64(700)
+	for _, tc := range []struct {
+		name      string
+		observed  *int64
+		proposed  int64
+		wantState string
+	}{
+		{"full sale to VAT without observed amount", nil, 10700, DraftManual},
+		{"VAT differs from document", &vat, 800, DraftManual},
+		{"VAT matches document", &vat, 700, DraftReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := DraftService{
+				Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+					return shopbrain.BookingAdvice{
+						Source: shopbrain.BookingNoHistory, Direction: "sale",
+						Candidates: []shopbrain.CodeName{{Code: "cash", Name: "เงินสด"}, {Code: "sale", Name: "รายได้จากการขาย"}, {Code: "vat", Name: "ภาษีขาย"}},
+					}, nil
+				},
+				Fallback: func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+					lines := []shopbrain.BookingLine{{Code: "cash", Side: "D", AmountSatang: 10700}, {Code: "vat", Side: "C", AmountSatang: tc.proposed}}
+					if tc.proposed < 10700 {
+						lines = append(lines, shopbrain.BookingLine{Code: "sale", Side: "C", AmountSatang: 10700 - tc.proposed})
+					}
+					return lines, nil
+				},
+			}
+			var draft Draft
+			err := d.decide(context.Background(), &draft, shopbrain.BookingBill{TotalSatang: 10700, VATSatang: tc.observed}, billRead{})
+			if err != nil || draft.State != tc.wantState {
+				t.Fatalf("draft state=%q, want %q, error=%v", draft.State, tc.wantState, err)
+			}
+		})
 	}
 }
 

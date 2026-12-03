@@ -143,7 +143,7 @@ func TestGeminiBookingFallbackSendsOnlyStructuredBillAndAllowedChart(t *testing.
 	bill := shopbrain.BookingBill{Number: "secret-tax-id", SellerTaxID: "secret-tax-id", Description: "เครื่องใช้", TotalSatang: 10700}
 	advice := shopbrain.BookingAdvice{Direction: "purchase", Candidates: []shopbrain.CodeName{{Code: "500", Name: "อุปกรณ์"}, {Code: "200", Name: "เจ้าหนี้"}}}
 	proposed, err := gemini.ProposeBooking(ctx, bill, advice)
-	if err != nil || !applyFallback(&advice, proposed, bill.TotalSatang) || len(advice.Lines) != 2 {
+	if err != nil || !applyFallback(&advice, proposed, bill) || len(advice.Lines) != 2 {
 		t.Fatalf("fallback did not produce a valid draft: %+v %v", proposed, err)
 	}
 	var data metricdata.ResourceMetrics
