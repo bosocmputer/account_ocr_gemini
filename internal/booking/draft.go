@@ -201,6 +201,9 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 }
 
 func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
+	if facts.mixed {
+		return s.decide(ctx, draft, bill, facts)
+	}
 	related := relatedAction(bill.DocumentType)
 	if draft.DateConfirmation != nil {
 		bill.Date = draft.DateConfirmation.Date

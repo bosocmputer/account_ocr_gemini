@@ -111,6 +111,10 @@ func TestDraftAsksForGroupingWhenEvidenceContainsDifferentBills(t *testing.T) {
 	if err != nil || got.State != DraftGrouping || got.DocumentID != "" {
 		t.Fatalf("mixed documents should wait for grouping: %+v %v", got, err)
 	}
+	if got.Number != "" || got.DocumentDate != "" || got.TotalSatang != 0 || got.Settlement != nil ||
+		got.VAT.AmountSatang != nil || got.WHT.AmountSatang != nil {
+		t.Fatalf("mixed pages exposed document-level values before grouping: %+v", got)
+	}
 }
 
 func TestDraftGroupsPageHeadersByIdentityRatherThanTaxIDFormatting(t *testing.T) {
