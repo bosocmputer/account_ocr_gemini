@@ -260,6 +260,33 @@ func TestColdStartFallbackCannotTreatSaleTotalAsUnobservedVAT(t *testing.T) {
 	}
 }
 
+func TestColdStartPurchaseNeedsADebitForTheItems(t *testing.T) {
+	bill := shopbrain.BookingBill{Description: "อุปกรณ์สำนักงาน 389.50", TotalSatang: 38950}
+	for _, tc := range []struct {
+		account shopbrain.CodeName
+		want    bool
+	}{
+		{shopbrain.CodeName{Code: "payable", Name: "เจ้าหนี้การค้าและเจ้าหนี้อื่น", Category: 2}, false},
+		{shopbrain.CodeName{Code: "deposit", Name: "เงินฝากธนาคาร", Category: 1}, false},
+		{shopbrain.CodeName{Code: "expense", Name: "ค่าเครื่องเขียน", Category: 5}, true},
+		{shopbrain.CodeName{Code: "asset", Name: "อุปกรณ์สำนักงาน", Category: 1}, true},
+	} {
+		t.Run(tc.account.Code, func(t *testing.T) {
+			advice := shopbrain.BookingAdvice{
+				Source: shopbrain.BookingNoHistory, Direction: "purchase",
+				Candidates: []shopbrain.CodeName{tc.account, {Code: "cash", Name: "เงินสดในมือ", Category: 1}},
+			}
+			lines := []shopbrain.BookingLine{
+				{Code: tc.account.Code, Side: "D", AmountSatang: bill.TotalSatang},
+				{Code: "cash", Side: "C", AmountSatang: bill.TotalSatang},
+			}
+			if got := applyFallback(&advice, lines, bill); got != tc.want {
+				t.Fatalf("accepted purchase proposal = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBookingFallbackRereadsCurrentShopPostingAccounts(t *testing.T) {
 	const shop = "shop-a"
 	bill := shopbrain.BookingBill{TotalSatang: 10700}

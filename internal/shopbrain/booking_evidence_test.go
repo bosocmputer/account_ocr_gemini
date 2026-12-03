@@ -58,17 +58,19 @@ func TestBookingCandidatesKeepOperatingExpensesAmongCashAndTaxAccounts(t *testin
 	accounts = append(accounts,
 		Account{Code: "supplies", Name: "ค่าวัสดุสิ้นเปลืองสำนักงาน", Category: 5},
 		Account{Code: "services", Name: "ค่าบริการอื่น", Category: 5},
+		Account{Code: "input-vat", Name: "ภาษีซื้อ", Category: 1},
 		Account{Code: "header", Name: "กระดาษ", Category: 5, IsMain: &main},
 	)
-	wht := int64(6000)
+	wht, vat := int64(6000), int64(7000)
 	for _, tc := range []struct {
 		desc, want string
-	}{{"กระดาษ A4 10 รีม", "supplies"}, {"ค่าบริการจัดเอกสาร", "services"}} {
-		got := BookingChartCandidates(accounts, BookingBill{Description: tc.desc, WHTSatang: &wht}, "purchase")
+	}{{"กระดาษ A4 10 รีม", "supplies"}, {"อุปกรณ์สำนักงาน", "supplies"}, {"ค่าบริการจัดเอกสาร", "services"}} {
+		got := BookingChartCandidates(accounts, BookingBill{Description: tc.desc, WHTSatang: &wht, VATSatang: &vat}, "purchase")
 		contains := func(code string) bool {
 			return slices.ContainsFunc(got, func(row CodeName) bool { return row.Code == code })
 		}
-		if len(got) != 30 || !contains(tc.want) || !contains("cash") || !contains("payables") || !contains("tax-payable") || contains("header") {
+		if len(got) != 30 || !contains(tc.want) || !contains("cash") || !contains("payables") || !contains("tax-payable") ||
+			!slices.ContainsFunc(got, func(row CodeName) bool { return row.Code == "input-vat" && row.Category == 1 }) || contains("header") {
 			t.Fatalf("unbalanced shortlist for %q: %+v", tc.desc, got)
 		}
 	}

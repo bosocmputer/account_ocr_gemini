@@ -410,17 +410,22 @@ func BookingChartCandidates(accounts []Account, bill BookingBill, direction stri
 			(direction == "purchase" && a.Category == 2 || direction == "sale" && a.Category == 1) {
 			score += 3
 		}
+		if bill.VATSatang != nil && *bill.VATSatang > 0 &&
+			(direction == "purchase" && a.Category == 1 && strings.Contains(name, "ภาษีซื้อ") ||
+				direction == "sale" && a.Category == 2 && strings.Contains(name, "ภาษีขาย")) {
+			score += 3
+		}
 		operating := (direction == "purchase" && a.Category == 5 || direction == "sale" && a.Category == 4) &&
 			!strings.Contains(name, "ภาษี")
 		// Bill descriptions can name the item or service while the chart uses a broader expense name.
 		if operating && direction == "purchase" &&
-			(strings.Contains(description, "กระดาษ") &&
+			((strings.Contains(description, "กระดาษ") || strings.Contains(description, "วัสดุสำนักงาน") || strings.Contains(description, "อุปกรณ์สำนักงาน")) &&
 				(strings.Contains(name, "วัสดุสิ้นเปลืองสำนักงาน") || strings.Contains(name, "วัสดุสำนักงาน") || strings.Contains(name, "เครื่องเขียน")) ||
 				strings.Contains(description, "ค่าบริการ") &&
 					(strings.Contains(name, "ค่าบริการอื่น") || strings.Contains(name, "ค่าบริการทั่วไป"))) {
 			score += 3
 		}
-		rows = append(rows, candidate{CodeName: CodeName{Code: a.Code, Name: a.Name}, score: score, operating: operating})
+		rows = append(rows, candidate{CodeName: CodeName{Code: a.Code, Name: a.Name, Category: a.Category}, score: score, operating: operating})
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].score > rows[j].score })
 	out := make([]CodeName, 0, min(candidateLimit, len(rows)))

@@ -170,8 +170,9 @@ func (a Account) AllowsPosting() bool {
 }
 
 type CodeName struct {
-	Code string `json:"code"`
-	Name string `json:"name"`
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	Category int    `json:"category,omitempty"`
 }
 
 type TemplateLine struct {

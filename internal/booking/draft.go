@@ -435,34 +435,55 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 	if !balancedLines(lines, bill.TotalSatang) {
 		return false
 	}
-	chart := make(map[string]string, len(advice.Candidates))
+	chart := make(map[string]shopbrain.CodeName, len(advice.Candidates))
 	for _, account := range advice.Candidates {
-		chart[account.Code] = account.Name
+		chart[account.Code] = account
 	}
 	var proposedVAT int64
+	needsPurchaseDebit := advice.Direction == "purchase" && strings.TrimSpace(bill.Description) != ""
+	purchaseDebitFound := false
 	differentAccount := false
 	for i := range lines {
-		name, ok := chart[lines[i].Code]
+		account, ok := chart[lines[i].Code]
 		if !ok {
 			return false
 		}
-		lines[i].Name = name
+		lines[i].Name = account.Name
 		differentAccount = differentAccount || lines[i].Code != lines[0].Code
-		taxName := strings.ReplaceAll(name, " ", "")
-		if (strings.Contains(taxName, "ภาษีซื้อ") || strings.Contains(taxName, "ภาษีขาย")) &&
-			!strings.Contains(taxName, "ต้องห้าม") && !strings.Contains(taxName, "ขอคืนไม่ได้") {
+		compactName := strings.ReplaceAll(account.Name, " ", "")
+		if needsPurchaseDebit && lines[i].Side == "D" {
+			purchaseDebitFound = purchaseDebitFound || itemPurchaseAccount(account, compactName)
+		}
+		if (strings.Contains(compactName, "ภาษีซื้อ") || strings.Contains(compactName, "ภาษีขาย")) &&
+			!strings.Contains(compactName, "ต้องห้าม") && !strings.Contains(compactName, "ขอคืนไม่ได้") {
 			if lines[i].AmountSatang > observedSatang(bill.VATSatang)-proposedVAT {
 				return false
 			}
 			proposedVAT += lines[i].AmountSatang
 		}
 	}
-	if !differentAccount || proposedVAT != 0 && proposedVAT != observedSatang(bill.VATSatang) {
+	if !differentAccount || needsPurchaseDebit && !purchaseDebitFound || proposedVAT != 0 && proposedVAT != observedSatang(bill.VATSatang) {
 		return false
 	}
 	advice.Source, advice.Lines = DraftAI, lines
 	advice.Warnings = append(advice.Warnings, "ข้อเสนอจาก AI · ยังไม่มีรายการอ้างอิงของกิจการ")
 	return true
+}
+
+func itemPurchaseAccount(account shopbrain.CodeName, name string) bool {
+	switch account.Category {
+	case 0, 5: // Accept expenses and legacy chart rows with no category.
+		return true
+	case 1:
+		for _, settlement := range []string{"เงินสด", "เงินฝาก", "ลูกหนี้", "ภาษีซื้อ", "ภาษีถูกหัก", "หักณที่จ่าย"} {
+			if strings.Contains(name, settlement) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func balancedLines(lines []shopbrain.BookingLine, total int64) bool {
