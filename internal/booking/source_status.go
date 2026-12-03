@@ -25,6 +25,7 @@ type DocumentStatus struct {
 	DocumentID     string     `json:"document_id,omitempty"`
 	Number         string     `json:"document_number,omitempty"`
 	Status         string     `json:"status"`
+	Reason         string     `json:"reason,omitempty"`
 	SaveAttemptID  string     `json:"save_attempt_id,omitempty"`
 	AutoCheckUntil *time.Time `json:"auto_check_until,omitempty"`
 }
@@ -141,7 +142,7 @@ func (s *Store) statusDrafts(ctx context.Context, shopID string, ids []string) (
 		return out, nil
 	}
 	cursor, err := s.draftsCollection().Find(ctx, bson.M{"shopid": shopID, "_id": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{
-		"_id": 1, "state": 1, "document_id": 1, "document_number": 1,
+		"_id": 1, "state": 1, "reason": 1, "document_id": 1, "document_number": 1,
 	}))
 	if err != nil {
 		return nil, err
@@ -161,9 +162,10 @@ func documentProgress(job Job, documentID string, draft Draft) DocumentStatus {
 	if state == "" {
 		state = "draft_pending"
 	}
-	view := DocumentStatus{DocumentID: documentID, Number: draft.Number, Status: state}
+	view := DocumentStatus{DocumentID: documentID, Number: draft.Number, Status: state, Reason: draft.Reason}
 	if save := job.saveFor(documentID); save != nil {
 		view.Status, view.SaveAttemptID = save.State, save.ID
+		view.Reason = ""
 		if save.State == SaveAwaiting {
 			view.AutoCheckUntil = save.AutoCheckUntil
 		}

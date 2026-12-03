@@ -66,6 +66,9 @@ func TestBookingSourceStatusesDistinguishIntakeAndActualDraftState(t *testing.T)
 	if rows[0].JobID != mixed.ID || rows[1].SourceVersion != fixtureVersion || rows[3].JobID != "" || rows[3].SourceVersion != "" {
 		t.Fatalf("status lost scope or intake information: %+v", rows)
 	}
+	if len(rows[0].Documents) != 1 || rows[0].Documents[0].Reason != "multiple_document_headers" {
+		t.Fatalf("queue lost the reason that the draft needs attention: %+v", rows[0])
+	}
 	var controls []struct {
 		UnstartedReadRevision int64 `json:"unstarted_read_revision"`
 	}
