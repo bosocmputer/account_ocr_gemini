@@ -91,6 +91,21 @@ func TestBookingTaxChecksUseExactVatAndWithholdingTotals(t *testing.T) {
 	}
 }
 
+func TestBookingRequiresReviewOfEstimatedVATEvenWhenFormMatches(t *testing.T) {
+	estimated := int64(4579)
+	draft := Draft{Advice: shopbrain.BookingAdvice{EstimatedVAT: &estimated}, VAT: TaxReview{State: DraftInformation, AmountObservation: ObservationMissing}}
+	for _, tc := range []struct {
+		amount float64
+		satang int64
+	}{{0, 0}, {45.79, 4579}} {
+		checks, err := journalTaxChecks(LedgerJournal{VAT: []LedgerVAT{{Amount: tc.amount}}}, draft)
+		if err != nil || len(checks) != 1 || checks[0].State != "estimated" || checks[0].Observed != nil ||
+			checks[0].Estimated == nil || *checks[0].Estimated != estimated || checks[0].Entered != tc.satang {
+			t.Fatalf("estimate lost or represented as an observed VAT amount: %+v, %v", checks, err)
+		}
+	}
+}
+
 func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.T) {
 	s, ctx := testStore(t)
 	job := submitFixture(t, ctx, s, "shop-a", time.Now())

@@ -49,10 +49,11 @@ type SaveAttempt struct {
 }
 
 type saveTaxCheck struct {
-	Tax      string `bson:"tax" json:"tax"`
-	State    string `bson:"state" json:"state"`
-	Observed *int64 `bson:"observed_satang,omitempty" json:"observed_satang,omitempty"`
-	Entered  int64  `bson:"entered_satang" json:"entered_satang"`
+	Tax       string `bson:"tax" json:"tax"`
+	State     string `bson:"state" json:"state"`
+	Observed  *int64 `bson:"observed_satang,omitempty" json:"observed_satang,omitempty"`
+	Estimated *int64 `bson:"estimated_satang,omitempty" json:"estimated_satang,omitempty"`
+	Entered   int64  `bson:"entered_satang" json:"entered_satang"`
 }
 
 func (a SaveAttempt) matchesProof(proof, referenceProof string) bool {
@@ -274,6 +275,8 @@ func journalTaxChecks(journal LedgerJournal, draft Draft) ([]saveTaxCheck, error
 		review := entry.review
 		check := saveTaxCheck{Tax: entry.tax, Observed: review.AmountSatang, Entered: entry.entered}
 		switch {
+		case entry.tax == "vat" && review.AmountSatang == nil && draft.Advice.EstimatedVAT != nil && *draft.Advice.EstimatedVAT > 0:
+			check.State, check.Estimated = "estimated", draft.Advice.EstimatedVAT
 		case review.AmountObservation == ObservationUnclear:
 			check.State = ObservationUnclear
 		case review.AmountSatang == nil:
