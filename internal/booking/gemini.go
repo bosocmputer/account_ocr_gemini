@@ -242,6 +242,12 @@ func geminiReadError(err error) error {
 		case provider.Code >= 500:
 			return &ProcessingError{Code: "gemini_unavailable", Retryable: true}
 		default:
+			for _, detail := range provider.Details {
+				info, ok := detail.(map[string]any)
+				if ok && info["@type"] == "type.googleapis.com/google.rpc.ErrorInfo" && info["reason"] == "API_KEY_INVALID" {
+					return &ProcessingError{Code: "gemini_credentials_invalid", Retryable: true}
+				}
+			}
 			return &ProcessingError{Code: "gemini_request_rejected"}
 		}
 	}

@@ -16,8 +16,26 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
+
+func TestGeminiIdentifiesInvalidKeyWithoutCheckpointingAnUnreadablePage(t *testing.T) {
+	response := &http.Response{StatusCode: http.StatusBadRequest}
+	body := []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}`)
+	failure := geminiReadError(googleapi.CheckResponseWithBody(response, body))
+	pages, err := evidenceFileIssue(PageRef{FileID: "fixture"}, failure)
+	var processing *ProcessingError
+	if len(pages) != 0 || !errors.As(err, &processing) || processing.Code != "gemini_credentials_invalid" || !processing.Retryable {
+		t.Fatalf("invalid credentials became an unreadable source: %+v, %v", pages, err)
+	}
+	other := []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INVALID_MEDIA"}]}}`)
+	failure = geminiReadError(googleapi.CheckResponseWithBody(response, other))
+	pages, err = evidenceFileIssue(PageRef{FileID: "fixture"}, failure)
+	if err != nil || len(pages) != 1 || pages[0].ErrorCode != "gemini_request_rejected" {
+		t.Fatalf("an invalid request should remain visible as a source issue: %+v, %v", pages, err)
+	}
+}
 
 func TestGeminiOCRUsesStructuredFactsAndReportsProviderLimits(t *testing.T) {
 	expected := fixtureExtractedPage()
