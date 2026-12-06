@@ -35,7 +35,15 @@ func TestAdjustmentEstimatesOnlyTheVerifiedDifference(t *testing.T) {
 		BaseDifference: n(-20000), VATDifference: n(-1400), TotalDifference: n(-21400)}
 	debit := AdjustmentEvidence{InvoiceNumber: "INV-123", OriginalBase: n(100000), CorrectedBase: n(120000),
 		BaseDifference: n(20000), VATDifference: n(1400), TotalDifference: n(21400)}
-	vat := LedgerVAT{Number: "INV-123", Base: 1000}
+	vat := LedgerVAT{Number: "INV-123", Base: 1000, Rate: 7, Amount: 70}
+	wrongVAT := credit
+	wrongVAT.VATDifference, wrongVAT.TotalDifference = n(-4000), n(-24000)
+	zeroVAT := credit
+	zeroVAT.VATDifference, zeroVAT.TotalDifference = n(0), n(-20000)
+	rounded := credit
+	rounded.VATDifference, rounded.TotalDifference = n(-1399), n(-21399)
+	noRate := LedgerVAT{Number: "INV-123", Base: 1000, Amount: 70}
+	zeroRate := LedgerVAT{Number: "INV-123", Base: 1000}
 	for _, test := range []struct {
 		name, kind, currency string
 		evidence             AdjustmentEvidence
@@ -44,6 +52,11 @@ func TestAdjustmentEstimatesOnlyTheVerifiedDifference(t *testing.T) {
 	}{
 		{"signed credit", "ใบลดหนี้", "", credit, []LedgerVAT{vat}, "consistent"},
 		{"debit", "ใบเพิ่มหนี้", "THB", debit, []LedgerVAT{vat}, "consistent"},
+		{"balanced numbers at wrong VAT rate", "ใบลดหนี้", "THB", wrongVAT, []LedgerVAT{vat}, "amount_conflict"},
+		{"zero VAT on taxed original", "ใบลดหนี้", "THB", zeroVAT, []LedgerVAT{vat}, "amount_conflict"},
+		{"zero-rated original", "ใบลดหนี้", "THB", zeroVAT, []LedgerVAT{zeroRate}, "consistent"},
+		{"one satang from separate rounding", "ใบลดหนี้", "THB", rounded, []LedgerVAT{vat}, "consistent"},
+		{"original VAT rate unavailable", "ใบลดหนี้", "THB", credit, []LedgerVAT{noRate}, "amount_conflict"},
 		{"wrong adjustment direction", "ใบเพิ่มหนี้", "THB", credit, []LedgerVAT{vat}, "amount_conflict"},
 		{"do not fall back to original GL amount", "ใบลดหนี้", "THB", AdjustmentEvidence{}, []LedgerVAT{vat}, "missing_source"},
 		{"invoice number differs", "ใบลดหนี้", "THB", credit, []LedgerVAT{{Number: "INV-1234", Base: 1000}}, "invoice_not_found"},
@@ -59,7 +72,8 @@ func TestAdjustmentEstimatesOnlyTheVerifiedDifference(t *testing.T) {
 				t.Fatalf("expected %s, got %+v", test.status, got)
 			}
 			if test.status == "consistent" {
-				if got.Amounts == nil || got.Amounts.Base != 20000 || got.Amounts.VAT != 1400 || got.Amounts.Total != 21400 {
+				if got.Amounts == nil || got.Amounts.Base != 20000 || got.Amounts.VAT != absoluteAdjustment(*test.evidence.VATDifference) ||
+					got.Amounts.Total != 20000+got.Amounts.VAT {
 					t.Fatalf("wrong adjustment amounts: %+v", got.Amounts)
 				}
 			} else if got.Amounts != nil {

@@ -125,7 +125,7 @@ func (r JournalReader) FindWithholdingByID(ctx context.Context, shopID, journalI
 
 func (r JournalReader) FindAdjustmentByID(ctx context.Context, shopID, journalID string) (LedgerJournal, error) {
 	fields := maps.Clone(originalJournalFields)
-	for _, field := range []string{"vats.vatdocno", "vats.vatbase", "vats.exceptvat"} {
+	for _, field := range []string{"vats.vatdocno", "vats.vatbase", "vats.vatrate", "vats.vatamount", "vats.exceptvat"} {
 		fields[field] = 1
 	}
 	return r.findActiveByID(ctx, shopID, journalID, fields)

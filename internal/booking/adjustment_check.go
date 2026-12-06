@@ -1,6 +1,7 @@
 package booking
 
 import (
+	"math"
 	"net/http"
 	"strings"
 
@@ -139,12 +140,33 @@ func compareAdjustment(draft Draft, rows []LedgerVAT) adjustmentCheck {
 		return result
 	}
 	amounts, ok := verifiedAdjustmentAmounts(facts, credit)
-	if !ok {
+	if !ok || !adjustmentVATMatchesOriginal(amounts, matched[0], *result.LedgerBase) {
 		result.Status = "amount_conflict"
 		return result
 	}
 	result.Status, result.Amounts = "consistent", &amounts
 	return result
+}
+
+func adjustmentVATMatchesOriginal(amounts adjustmentAmounts, original LedgerVAT, originalBase int64) bool {
+	rate := original.Rate
+	if !(rate >= 0 && rate <= 100) {
+		return false
+	}
+	originalVAT, ok := ledgerSatang(original.Amount)
+	if !ok {
+		return false
+	}
+	if rate == 0 {
+		return originalVAT == 0 && amounts.VAT == 0
+	}
+	// A rounded difference can vary by one satang when the two bases were rounded separately.
+	withinSatang := func(base, vat int64) bool {
+		expected := int64(math.Round(float64(base) * (rate / 100)))
+		difference := vat - expected
+		return difference >= -1 && difference <= 1
+	}
+	return withinSatang(originalBase, originalVAT) && withinSatang(amounts.Base, amounts.VAT)
 }
 
 func verifiedAdjustmentAmounts(facts *AdjustmentEvidence, credit bool) (adjustmentAmounts, bool) {

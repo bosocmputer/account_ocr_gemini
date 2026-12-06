@@ -78,7 +78,7 @@ func TestOriginalJournalLinkIsPerDocumentAndUsesCurrentLedgerIdentity(t *testing
 	for _, row := range []bson.M{
 		{"shopid": "shop-a", "guidfixed": "journal-a", "docno": "PV-100", "docdate": paymentDate.AddDate(0, 0, -3), "updatedat": now, "bookcode": "PV",
 			"debtaccounttype": 1, "creditor": bson.M{"code": "V17"},
-			"vats": bson.A{bson.M{"vatdocno": "INV-123", "vatbase": 1000.0, "vatamount": 70.0}}},
+			"vats": bson.A{bson.M{"vatdocno": "INV-123", "vatbase": 1000.0, "vatrate": 7.0, "vatamount": 70.0}}},
 		{"shopid": "shop-a", "guidfixed": "journal-c", "docno": "PV-101", "docdate": now, "updatedat": now, "bookcode": "PV",
 			"taxes": bson.A{bson.M{"taxdocno": "RELATED-2", "details": bson.A{bson.M{"taxbase": 1000.0, "taxamount": 30.0}}}}},
 		{"shopid": "shop-a", "guidfixed": "pending-journal", "docno": "PV-102", "docdate": now, "updatedat": now, "bookcode": "PV", "documentref": "original-group"},
