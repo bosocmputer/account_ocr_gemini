@@ -455,6 +455,9 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 		differentAccount = differentAccount || lines[i].Code != lines[0].Code
 		compactName := strings.ReplaceAll(account.Name, " ", "")
 		if needsPurchaseDebit && lines[i].Side == "D" {
+			if strings.Contains(compactName, "ภาษีอากร") && !hasDirectTaxExpense(bill.Description) {
+				return false
+			}
 			purchaseDebitFound = purchaseDebitFound || itemPurchaseAccount(account, compactName)
 		}
 		if (strings.Contains(compactName, "ภาษีซื้อ") || strings.Contains(compactName, "ภาษีขาย")) &&
@@ -471,6 +474,17 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 	advice.Source, advice.Lines = DraftAI, lines
 	advice.Warnings = append(advice.Warnings, "ข้อเสนอจาก AI · ยังไม่มีรายการอ้างอิงของกิจการ")
 	return true
+}
+
+// VAT or withholding mentioned on an ordinary purchase is not itself a tax expense.
+func hasDirectTaxExpense(description string) bool {
+	compact := strings.Join(strings.Fields(description), "")
+	for _, term := range []string{"ค่าอากร", "อากรแสตมป์", "อากรขาเข้า", "อากรขาออก", "ค่าภาษีอากร", "ชำระภาษีที่ดิน", "ชำระภาษีป้าย", "ค่าภาษีรถ", "ภาษีสรรพสามิต"} {
+		if strings.Contains(compact, term) {
+			return true
+		}
+	}
+	return false
 }
 
 func itemPurchaseAccount(account shopbrain.CodeName, name string) bool {

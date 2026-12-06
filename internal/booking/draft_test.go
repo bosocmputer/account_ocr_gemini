@@ -291,6 +291,36 @@ func TestColdStartPurchaseNeedsADebitForTheItems(t *testing.T) {
 	}
 }
 
+func TestColdStartPurchaseTaxExpenseRequiresEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, description string
+		want              bool
+	}{
+		{"office paper", "กระดาษถ่ายเอกสาร 2 รีม 480 บาท ไม่มี VAT และไม่มีหัก ณ ที่จ่าย", false},
+		{"VAT wording", "ค่ากระดาษถ่ายเอกสาร รวมภาษีมูลค่าเพิ่ม", false},
+		{"stamp duty", "ค่าอากรแสตมป์ตามใบเสร็จ", true},
+		{"tax payment", "ชำระภาษีที่ดินและสิ่งปลูกสร้าง", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bill := shopbrain.BookingBill{Description: tc.description, TotalSatang: 48000}
+			advice := shopbrain.BookingAdvice{
+				Source: shopbrain.BookingNoHistory, Direction: "purchase",
+				Candidates: []shopbrain.CodeName{
+					{Code: "53100", Name: "ค่าภาษีอากรอื่น ๆ", Category: 5},
+					{Code: "1112", Name: "เงินสดย่อย", Category: 1},
+				},
+			}
+			lines := []shopbrain.BookingLine{
+				{Code: "53100", Side: "D", AmountSatang: 48000},
+				{Code: "1112", Side: "C", AmountSatang: 48000},
+			}
+			if got := applyFallback(&advice, lines, bill); got != tc.want {
+				t.Fatalf("accepted tax expense = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBookingFallbackRereadsCurrentShopPostingAccounts(t *testing.T) {
 	const shop = "shop-a"
 	bill := shopbrain.BookingBill{TotalSatang: 10700}
