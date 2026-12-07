@@ -40,6 +40,11 @@ func TestKnowledgeDraftValidation(t *testing.T) {
 	if result.Kind != "rule" || result.Question != "" || len(result.Data.Lines) != 2 {
 		t.Fatalf("expected validated rule: %+v", result)
 	}
+	p.ReplaceFrom, p.ReplaceTo = "unrequested", "unrequested"
+	result = b.prepareKnowledgeDraft(text, p)
+	if result.Kind != "rule" || result.Question != "" || len(result.Data.Lines) != 2 || len(result.Before) != 0 {
+		t.Fatalf("explicit journal lines should use the direct rule path: %+v", result)
+	}
 	p.Data.Lines[0].AccountCode = "520"
 	if result := b.prepareKnowledgeDraft(text, p); result.Kind != "" || result.Question == "" {
 		t.Fatalf("accepted code absent from the user's text: %+v", result)

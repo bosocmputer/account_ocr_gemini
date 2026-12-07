@@ -235,8 +235,8 @@ func (b *Brain) prepareKnowledgeDraft(text string, p draftProposal) knowledgeDra
 		}) {
 			return ask("ต้องการให้ใช้กับรหัสประเภทเอกสารใดของกิจการ?")
 		}
-		if p.ReplaceFrom != "" || p.ReplaceTo != "" {
-			if len(d.Lines) > 0 || p.ReplaceFrom == p.ReplaceTo || d.VAT != nil || d.WHT != nil || !b.explicitRemapOrigin(terms, p.ReplaceFrom) || !b.explicitDraftAccount(terms, p.ReplaceTo) {
+		if len(d.Lines) == 0 && (p.ReplaceFrom != "" || p.ReplaceTo != "") {
+			if p.ReplaceFrom == p.ReplaceTo || d.VAT != nil || d.WHT != nil || !b.explicitRemapOrigin(terms, p.ReplaceFrom) || !b.explicitDraftAccount(terms, p.ReplaceTo) {
 				return ask("กรุณาระบุรหัสบัญชีเดิมและบัญชีใหม่ให้ชัดเจน หรือระบุเดบิตและเครดิตที่ต้องการ")
 			}
 			before = b.draftHistoryLines(d, p.ReplaceFrom)
@@ -349,8 +349,10 @@ func knowledgeDraftSchema() *genai.Schema {
 	line := object(map[string]*genai.Schema{"accountcode": str, "side": str, "basis": str, "weight": number})
 	line.Required = []string{"accountcode", "side"}
 	return object(map[string]*genai.Schema{
-		"kind":     {Type: genai.TypeString, Format: "enum", Enum: knowledgeDraftKinds},
-		"question": str, "replace_from": str, "replace_to": str,
+		"kind":         {Type: genai.TypeString, Format: "enum", Enum: knowledgeDraftKinds},
+		"question":     str,
+		"replace_from": {Type: genai.TypeString, Description: "Only for an explicit request to replace an old account based on past entries. Omit for a rule with debit and credit lines."},
+		"replace_to":   {Type: genai.TypeString, Description: "Only for an explicit account substitution based on past entries. Omit for a rule with debit and credit lines."},
 		"data": object(map[string]*genai.Schema{
 			"name": str, "text": str, "party_taxid": str, "party_code": str, "party_kind": str,
 			"contains": str, "docformat": str, "bill_type": str, "effective_date": str,
