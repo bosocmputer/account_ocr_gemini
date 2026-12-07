@@ -340,7 +340,12 @@ var googleKey = regexp.MustCompile(`AIza[0-9A-Za-z_\-]{20,}`)
 // redactAPIKey hides a Google API key if an error message ever carries one.
 func redactAPIKey(s string) string { return googleKey.ReplaceAllString(s, "AIza***") }
 
-func knowledgeDraftSchema() *genai.Schema {
+var (
+	explicitDebitCode  = regexp.MustCompile(`(?i)(?:เดบิต|debit)\s*(?:บัญชี\s*)?[0-9][a-z0-9_.-]*`)
+	explicitCreditCode = regexp.MustCompile(`(?i)(?:เครดิต|credit)\s*(?:บัญชี\s*)?[0-9][a-z0-9_.-]*`)
+)
+
+func knowledgeDraftSchema(request string) *genai.Schema {
 	str := &genai.Schema{Type: genai.TypeString}
 	number := &genai.Schema{Type: genai.TypeNumber}
 	object := func(fields map[string]*genai.Schema) *genai.Schema {
@@ -348,7 +353,7 @@ func knowledgeDraftSchema() *genai.Schema {
 	}
 	line := object(map[string]*genai.Schema{"accountcode": str, "side": str, "basis": str, "weight": number})
 	line.Required = []string{"accountcode", "side"}
-	return object(map[string]*genai.Schema{
+	schema := object(map[string]*genai.Schema{
 		"kind":         {Type: genai.TypeString, Format: "enum", Enum: knowledgeDraftKinds},
 		"question":     str,
 		"replace_from": {Type: genai.TypeString, Description: "Only for an explicit request to replace an old account based on past entries. Omit for a rule with debit and credit lines."},
@@ -362,6 +367,12 @@ func knowledgeDraftSchema() *genai.Schema {
 			"wht":   object(map[string]*genai.Schema{"taxrate": number}),
 		}),
 	})
+	if explicitDebitCode.MatchString(request) && explicitCreditCode.MatchString(request) {
+		delete(schema.Properties, "replace_from")
+		delete(schema.Properties, "replace_to")
+		schema.Properties["data"].Description = "The request gives explicit debit and credit codes. Use them as journal lines for a rule."
+	}
+	return schema
 }
 
 var knowledgeDraftKinds = []string{"rule", "remap", "alias", "note"}
@@ -384,7 +395,7 @@ func GeminiKnowledgeDraft(ctx context.Context, input draftContext) (draftProposa
 	model.SetTemperature(0)
 	model.SetMaxOutputTokens(2048)
 	model.ResponseMIMEType = "application/json"
-	model.ResponseSchema = knowledgeDraftSchema()
+	model.ResponseSchema = knowledgeDraftSchema(input.Request)
 	model.SystemInstruction = genai.NewUserContent(genai.Text(knowledgeDraftInstructions))
 	response, err := model.GenerateContent(ctx, genai.Text(payload))
 	if err != nil {

@@ -61,6 +61,17 @@ func TestKnowledgeDraftValidation(t *testing.T) {
 	}
 }
 
+func TestKnowledgeDraftSchemaKeepsAccountReplacementForRequestsWithoutBothSides(t *testing.T) {
+	direct := knowledgeDraftSchema("เดบิตบัญชี 11111 เต็มยอด เครดิตบัญชี 41102 เต็มยอด")
+	if direct.Properties["replace_from"] != nil || direct.Properties["replace_to"] != nil || direct.Properties["data"].Properties["lines"] == nil {
+		t.Fatal("direct rules should describe journal lines without a history replacement")
+	}
+	replace := knowledgeDraftSchema("สำหรับบิลค่าขนส่ง ใช้บัญชี 510 แทน 520")
+	if replace.Properties["replace_from"] == nil || replace.Properties["replace_to"] == nil {
+		t.Fatal("scoped account replacement should still be available")
+	}
+}
+
 func TestKnowledgeDraftReusesOnlyUnambiguousHistory(t *testing.T) {
 	m := MasterData{
 		Accounts:  []Account{{Code: "510", Name: "ค่าขนส่ง"}, {Code: "520", Name: "ค่าใช้จ่ายเบ็ดเตล็ด"}, {Code: "210", Name: "เจ้าหนี้การค้า"}, {Code: "110", Name: "เงินสด"}},
