@@ -490,6 +490,59 @@ func TestDraftDistinguishesZeroMissingAndUnclearTaxAmounts(t *testing.T) {
 	}
 }
 
+func TestDraftUsesExplicitTaxRatesWithoutShopHistory(t *testing.T) {
+	service := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		return shopbrain.BookingAdvice{
+			Source: DraftAI, Direction: "purchase",
+			Lines: []shopbrain.BookingLine{{Code: "500", Side: "D", AmountSatang: 107000}, {Code: "100", Side: "C", AmountSatang: 107000}},
+		}, nil
+	}}
+	for _, tc := range []struct {
+		name, vatRate, whtRate, secondRate string
+		wantVAT, wantWHT                   string
+	}{
+		{"printed rates", "๗%", "3.00 %", "", DraftReady, DraftReady},
+		{"missing rates", "", "", "", DraftInformation, DraftInformation},
+		{"amount mismatches the rate", "8%", "5%", "", DraftInformation, DraftInformation},
+		{"conflicting page rates", "7%", "3%", "8%", DraftInformation, DraftReady},
+		{"unverified rate text", "7-10%", "3 บาท", "", DraftInformation, DraftInformation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pages := []ExtractedPage{fixtureExtractedPage(), {Fields: map[string]Observed{}}}
+			for field, value := range map[string]string{
+				"total": "1070.00", "vat": "70.00", "vat_taxable_base": "1000.00",
+				"withholding": "30.00", "withholding_base": "1000.00",
+				"vat_rate": tc.vatRate, "withholding_rate": tc.whtRate,
+			} {
+				if value != "" {
+					pages[0].Fields[field] = Observed{State: ObservationFound, Text: value}
+				}
+			}
+			if tc.secondRate != "" {
+				pages[1].Fields["vat_rate"] = Observed{State: ObservationFound, Text: tc.secondRate}
+			}
+			raw, err := json.Marshal(map[string]any{"fields": pages[0].Fields})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodePage(raw); err != nil {
+				t.Fatalf("OCR output rejected explicit rate fields: %v", err)
+			}
+			bill, facts, err := readBillFromPages("bill", len(pages), func(i int) (ExtractedPage, error) { return pages[i], nil })
+			var draft Draft
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.draftFromBill(context.Background(), &draft, bill, facts); err != nil {
+				t.Fatal(err)
+			}
+			if draft.State != DraftReady || draft.VAT.State != tc.wantVAT || draft.WHT.State != tc.wantWHT {
+				t.Fatalf("got draft=%s VAT=%s WHT=%s, want %s/%s/%s", draft.State, draft.VAT.State, draft.WHT.State, DraftReady, tc.wantVAT, tc.wantWHT)
+			}
+		})
+	}
+}
+
 func TestDraftAsksWhichTotalToBookWhenObservedAmountsDisagree(t *testing.T) {
 	d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 		t.Fatal("amount mismatch reached the booking decision")

@@ -17,7 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const evidenceSchemaVersion = "5"
+const evidenceSchemaVersion = "6"
 
 const (
 	ObservationFound    = "found"
@@ -37,7 +37,7 @@ var (
 	optionalEvidenceFieldNames = []string{
 		"original_invoice_number", "original_taxable_base", "corrected_taxable_base", "adjustment_base", "adjustment_vat", "adjustment_total",
 		"payment_reference", "payment_invoice_number", "paid_amount",
-		"vat_taxable_base", "vat_exempt_base", "net_payable", "retention", "withholding_breakdown",
+		"vat_taxable_base", "vat_exempt_base", "net_payable", "retention", "withholding_breakdown", "vat_rate", "withholding_rate",
 	}
 )
 

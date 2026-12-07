@@ -26,12 +26,13 @@ const (
 var ErrMoreDrafts = errors.New("booking has more grouped drafts to generate")
 
 type TaxReview struct {
-	State             string `bson:"state" json:"state"`
-	AmountObservation string `bson:"amount_observation,omitempty" json:"amount_observation,omitempty"`
-	AmountSatang      *int64 `bson:"amount_satang,omitempty" json:"amount_satang,omitempty"`
-	BaseSatang        *int64 `bson:"base_satang,omitempty" json:"base_satang,omitempty"`
-	ExemptSatang      *int64 `bson:"exempt_satang,omitempty" json:"exempt_satang,omitempty"`
-	MultipleRates     bool   `bson:"multiple_rates,omitempty" json:"multiple_rates,omitempty"`
+	State             string   `bson:"state" json:"state"`
+	AmountObservation string   `bson:"amount_observation,omitempty" json:"amount_observation,omitempty"`
+	AmountSatang      *int64   `bson:"amount_satang,omitempty" json:"amount_satang,omitempty"`
+	BaseSatang        *int64   `bson:"base_satang,omitempty" json:"base_satang,omitempty"`
+	ExemptSatang      *int64   `bson:"exempt_satang,omitempty" json:"exempt_satang,omitempty"`
+	MultipleRates     bool     `bson:"multiple_rates,omitempty" json:"multiple_rates,omitempty"`
+	Rate              *float64 `bson:"rate,omitempty" json:"rate,omitempty"`
 }
 
 type SettlementReview struct {
@@ -327,16 +328,24 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	default:
 		draft.State = DraftReady
 	}
+	var vatHistory, whtHistory float64
+	if advice.VAT != nil {
+		vatHistory = advice.VAT.VatRate
+	}
+	if advice.WHT != nil {
+		whtHistory = advice.WHT.TaxRate
+	}
+	vatRate, whtRate := facts.vatRate.rate(vatHistory), facts.whtRate.rate(whtHistory)
 	exempt := observedSatang(draft.VAT.ExemptSatang)
-	if advice.VAT != nil && exempt >= 0 && taxMatches(draft.VAT, advice.VAT.VatRate) &&
+	if exempt >= 0 && taxMatches(draft.VAT, vatRate) &&
 		*draft.VAT.BaseSatang+*draft.VAT.AmountSatang+exempt == bill.TotalSatang {
-		draft.VAT.State = DraftReady
-	} else if draft.VAT.State == TaxNotApplicable && advice.VAT != nil && advice.VAT.VatRate > 0 {
+		draft.VAT.State, draft.VAT.Rate = DraftReady, &vatRate
+	} else if draft.VAT.State == TaxNotApplicable && (vatHistory > 0 || vatRate > 0 || facts.vatRate.unclear) {
 		draft.VAT.State = DraftInformation
 	}
-	if !draft.WHT.MultipleRates && advice.WHT != nil && taxMatches(draft.WHT, advice.WHT.TaxRate) {
-		draft.WHT.State = DraftReady
-	} else if draft.WHT.State == TaxNotApplicable && advice.WHT != nil && advice.WHT.TaxRate > 0 {
+	if !draft.WHT.MultipleRates && taxMatches(draft.WHT, whtRate) {
+		draft.WHT.State, draft.WHT.Rate = DraftReady, &whtRate
+	} else if draft.WHT.State == TaxNotApplicable && (whtHistory > 0 || whtRate > 0 || facts.whtRate.unclear) {
 		draft.WHT.State = DraftInformation
 	}
 	return nil

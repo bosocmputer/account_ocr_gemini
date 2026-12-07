@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ type billRead struct {
 	totalReported, whtMultiple        bool
 	vatUnclear, withholdingUnclear    bool
 	whtBase, vatBase, vatExempt       *int64
+	vatRate, whtRate                  printedTaxRate
 	netPayable, retention             *int64
 	adjustment                        AdjustmentEvidence
 	payment                           PaymentEvidence
@@ -54,6 +56,8 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 		}
 		facts.adjustment.observe(page.Fields)
 		facts.payment.observe(page.Fields)
+		facts.vatRate.observe(page.Fields["vat_rate"])
+		facts.whtRate.observe(page.Fields["withholding_rate"])
 		withholdingBreakdown := page.Fields["withholding_breakdown"].State
 		facts.whtMultiple = facts.whtMultiple || withholdingBreakdown == ObservationFound || withholdingBreakdown == ObservationUnclear
 		for _, name := range []string{
@@ -131,6 +135,42 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 	facts.payment.Date = bill.Date
 	facts.printedDate = values["document_date"]
 	return bill, facts, nil
+}
+
+var taxPercentage = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,2})?$`)
+
+type printedTaxRate struct {
+	value   *float64
+	unclear bool
+}
+
+func (r *printedTaxRate) observe(field Observed) {
+	if field.State == ObservationUnclear {
+		r.unclear = true
+	}
+	if field.State != ObservationFound {
+		return
+	}
+	text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(thaiDigits(field.Text)), "%"))
+	value, err := strconv.ParseFloat(text, 64)
+	if !taxPercentage.MatchString(text) || err != nil || value > 100 || (r.value != nil && *r.value != value) {
+		r.unclear = true
+		return
+	}
+	r.value = &value
+}
+
+func (r printedTaxRate) rate(history float64) float64 {
+	if r.unclear {
+		return 0
+	}
+	if r.value != nil {
+		if history > 0 && math.Abs(history-*r.value) > 0.000001 {
+			return 0
+		}
+		return *r.value
+	}
+	return history
 }
 
 func groupingDocumentRole(title string) string {
