@@ -62,11 +62,14 @@ func TestKnowledgeDraftValidation(t *testing.T) {
 }
 
 func TestKnowledgeDraftSchemaKeepsAccountReplacementForRequestsWithoutBothSides(t *testing.T) {
-	direct := knowledgeDraftSchema("เดบิตบัญชี 11111 เต็มยอด เครดิตบัญชี 41102 เต็มยอด")
+	direct := knowledgeDraftSchema(draftContext{Request: "เดบิตบัญชี 11111 เต็มยอด เครดิตบัญชี 41102 เต็มยอด"})
 	if direct.Properties["replace_from"] != nil || direct.Properties["replace_to"] != nil || direct.Properties["data"].Properties["lines"] == nil {
 		t.Fatal("direct rules should describe journal lines without a history replacement")
 	}
-	replace := knowledgeDraftSchema("สำหรับบิลค่าขนส่ง ใช้บัญชี 510 แทน 520")
+	if direct.Properties["data"].Properties["party_code"] != nil || direct.Properties["data"].Properties["docformat"] != nil {
+		t.Fatal("conditions without named candidates should be omitted")
+	}
+	replace := knowledgeDraftSchema(draftContext{Request: "สำหรับบิลค่าขนส่ง ใช้บัญชี 510 แทน 520"})
 	if replace.Properties["replace_from"] == nil || replace.Properties["replace_to"] == nil {
 		t.Fatal("scoped account replacement should still be available")
 	}
