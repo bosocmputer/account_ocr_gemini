@@ -573,6 +573,35 @@ func TestDraftUsesExplicitTaxRatesWithoutShopHistory(t *testing.T) {
 	}
 }
 
+func TestDraftUsesOnlyAnUnambiguousPrintedCounterpartyForItsDirection(t *testing.T) {
+	for _, tc := range []struct{ direction, secondSeller, want string }{
+		{"purchase", "ผู้ขาย", "ผู้ขาย"},
+		{"purchase", "ผู้ขายอื่น", ""},
+		{"sale", "ผู้ขาย", "ผู้ซื้อ"},
+	} {
+		t.Run(tc.direction+"/"+tc.secondSeller, func(t *testing.T) {
+			pages := []ExtractedPage{fixtureExtractedPage(), {Fields: map[string]Observed{}}}
+			pages[0].Fields["seller_name"] = Observed{State: ObservationFound, Text: "ผู้ขาย"}
+			pages[0].Fields["buyer_name"] = Observed{State: ObservationFound, Text: "ผู้ซื้อ"}
+			pages[1].Fields["seller_name"] = Observed{State: ObservationFound, Text: tc.secondSeller}
+			bill, facts, err := readBillFromPages("bill", len(pages), func(i int) (ExtractedPage, error) { return pages[i], nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			service := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+				return shopbrain.BookingAdvice{Source: DraftAI, Direction: tc.direction}, nil
+			}}
+			var draft Draft
+			if err := service.draftFromBill(context.Background(), &draft, bill, facts); err != nil {
+				t.Fatal(err)
+			}
+			if draft.CounterpartyName != tc.want {
+				t.Fatalf("printed counterparty = %q, want %q", draft.CounterpartyName, tc.want)
+			}
+		})
+	}
+}
+
 func TestDraftAsksWhichTotalToBookWhenObservedAmountsDisagree(t *testing.T) {
 	d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 		t.Fatal("amount mismatch reached the booking decision")

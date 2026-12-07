@@ -60,6 +60,7 @@ type Draft struct {
 	PrintedDate      string                    `bson:"printed_date,omitempty" json:"printed_date,omitempty"`
 	DateConfirmation *DocumentDateConfirmation `bson:"date_confirmation,omitempty" json:"date_confirmation,omitempty"`
 	DocumentType     string                    `bson:"document_type,omitempty" json:"document_type,omitempty"`
+	CounterpartyName string                    `bson:"counterparty_name,omitempty" json:"counterparty_name,omitempty"`
 	Currency         string                    `bson:"currency,omitempty" json:"currency,omitempty"`
 	TotalSatang      int64                     `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
 	Settlement       *SettlementReview         `bson:"settlement,omitempty" json:"settlement,omitempty"`
@@ -311,6 +312,12 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		}
 	}
 	draft.Advice = advice
+	switch {
+	case advice.Direction == "purchase" && !facts.sellerNameConflict:
+		draft.CounterpartyName = bill.SellerName
+	case advice.Direction == "sale" && !facts.buyerNameConflict:
+		draft.CounterpartyName = bill.BuyerName
+	}
 	switch {
 	case advice.Source == shopbrain.BookingMissing || advice.Source == shopbrain.BookingConflict:
 		draft.State, draft.Reason = DraftInformation, advice.Source

@@ -13,16 +13,17 @@ import (
 )
 
 type billRead struct {
-	mixed, unreadable, amountConflict bool
-	pdfPasswordRequired               bool
-	totalReported, whtMultiple        bool
-	vatUnclear, withholdingUnclear    bool
-	whtBase, vatBase, vatExempt       *int64
-	vatRate, whtRate                  printedTaxRate
-	netPayable, retention             *int64
-	adjustment                        AdjustmentEvidence
-	payment                           PaymentEvidence
-	printedDate                       string
+	mixed, unreadable, amountConflict     bool
+	pdfPasswordRequired                   bool
+	totalReported, whtMultiple            bool
+	vatUnclear, withholdingUnclear        bool
+	whtBase, vatBase, vatExempt           *int64
+	vatRate, whtRate                      printedTaxRate
+	netPayable, retention                 *int64
+	adjustment                            AdjustmentEvidence
+	payment                               PaymentEvidence
+	printedDate                           string
+	sellerNameConflict, buyerNameConflict bool
 }
 
 func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
@@ -79,6 +80,10 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 				facts.mixed = facts.mixed || documentNumberKey(old) != documentNumberKey(value)
 			case "seller_tax_id", "buyer_tax_id":
 				facts.mixed = facts.mixed || !samePrintedTaxID(old, value)
+			case "seller_name":
+				facts.sellerNameConflict = facts.sellerNameConflict || !strings.EqualFold(old, value)
+			case "buyer_name":
+				facts.buyerNameConflict = facts.buyerNameConflict || !strings.EqualFold(old, value)
 			case "document_date":
 				facts.mixed = facts.mixed || !samePrintedBillDate(old, value)
 			case "document_type":
