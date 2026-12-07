@@ -453,6 +453,7 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 	}
 	var proposedVAT int64
 	needsPurchaseDebit := advice.Direction == "purchase" && strings.TrimSpace(bill.Description) != ""
+	paidCash := advice.Direction == "purchase" && explicitCashSettlement(bill)
 	purchaseDebitFound := false
 	differentAccount := false
 	for i := range lines {
@@ -463,6 +464,9 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 		lines[i].Name = account.Name
 		differentAccount = differentAccount || lines[i].Code != lines[0].Code
 		compactName := strings.ReplaceAll(account.Name, " ", "")
+		if paidCash && lines[i].Side == "C" && strings.Contains(compactName, "เจ้าหนี้") && !strings.Contains(compactName, "ภาษี") {
+			return false
+		}
 		if needsPurchaseDebit && lines[i].Side == "D" {
 			if strings.Contains(compactName, "ภาษีอากร") && !hasDirectTaxExpense(bill.Description) {
 				return false
@@ -483,6 +487,21 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 	advice.Source, advice.Lines = DraftAI, lines
 	advice.Warnings = append(advice.Warnings, "ข้อเสนอจาก AI · ยังไม่มีรายการอ้างอิงของกิจการ")
 	return true
+}
+
+func explicitCashSettlement(bill shopbrain.BookingBill) bool {
+	payment := strings.Join(strings.Fields(strings.ToLower(bill.Payment)), "")
+	for _, extra := range []string{"ยังไม่", "ค้างชำระ", "ค้างจ่าย", "บางส่วน", "มัดจำ", "โอน", "บัตร", "เช็ค", "เช็ก", "unpaid", "notpaid", "notyetpaid", "paidinpart", "partially", "deposit", "transfer", "card", "cheque"} {
+		if strings.Contains(payment, extra) {
+			return false
+		}
+	}
+	for _, paid := range []string{"ชำระเงินสดแล้ว", "ชำระด้วยเงินสดแล้ว", "จ่ายเงินสดแล้ว", "รับเงินสดแล้ว", "paidincash", "cashreceived"} {
+		if strings.Contains(payment, paid) {
+			return true
+		}
+	}
+	return strings.Contains(bill.DocumentType, "ใบเสร็จ") && strings.Contains(payment, "รับชำระเงินสด")
 }
 
 // VAT or withholding mentioned on an ordinary purchase is not itself a tax expense.

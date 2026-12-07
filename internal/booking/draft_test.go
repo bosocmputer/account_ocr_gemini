@@ -321,6 +321,36 @@ func TestColdStartPurchaseTaxExpenseRequiresEvidence(t *testing.T) {
 	}
 }
 
+func TestCashPurchaseProposalDoesNotUsePayablesForFullPayment(t *testing.T) {
+	for _, test := range []struct {
+		name, document, payment, credit string
+		want                            bool
+	}{
+		{"cash receipt paid", "ใบกำกับภาษี / ใบเสร็จรับเงิน", "รับชำระเงินสดสุทธิ 2,080.00 บาท", "payable", false},
+		{"cash payment explicitly complete", "ใบกำกับภาษี", "ชำระเงินสดแล้ว 2,080.00 บาท", "payable", false},
+		{"settled in cash", "ใบเสร็จรับเงิน", "ชำระเงินสดแล้ว 2,080.00 บาท", "cash", true},
+		{"cash terms only", "ใบแจ้งหนี้", "กำหนดชำระเงินสด", "payable", true},
+		{"not yet paid in cash", "ใบแจ้งหนี้", "ยังไม่ได้ชำระเงินสด", "payable", true},
+		{"partial cash payment", "ใบเสร็จรับเงิน", "ชำระเงินสดแล้วบางส่วน", "payable", true},
+		{"not yet paid in English", "Invoice", "Not yet paid in cash", "payable", true},
+		{"mixed payment", "ใบเสร็จรับเงิน", "ชำระเงินสดและโอนเงินแล้ว", "payable", true},
+		{"no payment evidence", "ใบแจ้งหนี้", "", "payable", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bill := shopbrain.BookingBill{Description: "ค่าบริการจัดเอกสาร", DocumentType: test.document, Payment: test.payment, TotalSatang: 214000}
+			advice := shopbrain.BookingAdvice{Source: shopbrain.BookingNoHistory, Direction: "purchase", Candidates: []shopbrain.CodeName{
+				{Code: "expense", Name: "ค่าบริการอื่น", Category: 5}, {Code: "payable", Name: "เจ้าหนี้การค้าและเจ้าหนี้อื่น", Category: 2},
+				{Code: "cash", Name: "เงินสดในมือ", Category: 1}, {Code: "wht", Name: "ภาษีเงินได้หัก ณ ที่จ่ายค้างจ่าย", Category: 2},
+			}}
+			lines := []shopbrain.BookingLine{{Code: "expense", Side: "D", AmountSatang: 214000},
+				{Code: "wht", Side: "C", AmountSatang: 6000}, {Code: test.credit, Side: "C", AmountSatang: 208000}}
+			if got := applyFallback(&advice, lines, bill); got != test.want {
+				t.Fatalf("accepted proposal = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestBookingFallbackRereadsCurrentShopPostingAccounts(t *testing.T) {
 	const shop = "shop-a"
 	bill := shopbrain.BookingBill{TotalSatang: 10700}
