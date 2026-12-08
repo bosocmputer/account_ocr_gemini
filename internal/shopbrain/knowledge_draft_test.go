@@ -63,6 +63,9 @@ func TestKnowledgeDraftValidation(t *testing.T) {
 
 func TestKnowledgeDraftSchemaKeepsAccountReplacementForRequestsWithoutBothSides(t *testing.T) {
 	direct := knowledgeDraftSchema(draftContext{Request: "เดบิตบัญชี 11111 เต็มยอด เครดิตบัญชี 41102 เต็มยอด"})
+	if len(direct.Required) != 1 || direct.Required[0] != "data" || direct.Properties["question"] != nil {
+		t.Fatal("Gemini should always return the data object for server-side validation")
+	}
 	if direct.Properties["replace_from"] != nil || direct.Properties["replace_to"] != nil || direct.Properties["data"].Properties["lines"] == nil {
 		t.Fatal("direct rules should describe journal lines without a history replacement")
 	}
