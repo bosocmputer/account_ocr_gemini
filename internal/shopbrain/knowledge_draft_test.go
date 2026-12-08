@@ -39,6 +39,11 @@ func TestKnowledgeDraftValidatesRemapReturnedInReplacementFields(t *testing.T) {
 	if draft := b.prepareKnowledgeDraft("เฉพาะบิลค่าขนส่ง ใช้ 41102 แทน 41101 ตั้งแต่ 3 ธันวาคม 2569", proposal); draft.Data != nil || draft.Question == "" {
 		t.Fatalf("a scoped request must not become a shop-wide remap: %+v", draft)
 	}
+	missingScope := proposal
+	missingScope.Data.FromAccount, missingScope.Data.ToAccount = "41101", "41102"
+	if draft := b.prepareKnowledgeDraft("เฉพาะบิลค่าขนส่ง ใช้ 41102 แทน 41101 ตั้งแต่ 3 ธันวาคม 2569", missingScope); draft.Data != nil || draft.Question == "" {
+		t.Fatalf("a complete account pair must not bypass a missing bill restriction: %+v", draft)
+	}
 	for _, change := range []func(*draftProposal){
 		func(p *draftProposal) { p.Data.ToAccount = "41101" },
 		func(p *draftProposal) { p.ReplaceTo = "41999" },
@@ -144,10 +149,26 @@ func TestKnowledgeDraftReusesOnlyUnambiguousHistory(t *testing.T) {
 	if result.Kind != "rule" || len(result.Before) != 2 || result.Data.Lines[0].AccountCode != "510" || result.Data.Lines[1].AccountCode != "210" {
 		t.Fatalf("expected to reuse the matching shape: %+v", result)
 	}
+	scoped := draftProposal{Kind: "remap", Data: KnowledgeData{
+		FromAccount: "520", ToAccount: "510", PartyCode: "C1", BillType: "purchase", Contains: "ค่าขนส่ง", EffectiveDate: "2026-12-01",
+	}}
+	result = b.prepareKnowledgeDraft(text, scoped)
+	if result.Kind != "rule" || len(result.Before) != 2 || result.Data.PartyKind != "creditor" || result.Data.PartyCode != "C1" ||
+		result.Data.Contains != "ค่าขนส่ง" || result.Data.Lines[0].AccountCode != "510" || result.Data.Lines[1].AccountCode != "210" {
+		t.Fatalf("a replacement with verified bill restrictions should reuse the matching history as a rule: %+v", result)
+	}
+	pairOnly := scoped
+	pairOnly.Data.PartyCode = ""
+	if result := b.prepareKnowledgeDraft("เฉพาะบิลซื้อที่มีคำว่า ค่าขนส่ง ใช้ 510 แทน 520 ตั้งแต่ 1 ธ.ค. 2569", pairOnly); result.Data != nil || !strings.Contains(result.Question, "เดบิตและเครดิต") {
+		t.Fatalf("replacement without sufficiently scoped history should ask for journal accounts: %+v", result)
+	}
 	second.Details = []rawDetail{{AccountCode: "520", Debit: 100}, {AccountCode: "110", Credit: 100}}
 	b = Build(m, []Journal{first, second}, nil, 0, mechanicsOptions(day(10)))
 	if result := b.prepareKnowledgeDraft(text, p); result.Kind != "" || result.Question == "" {
 		t.Fatalf("accepted ambiguous history: %+v", result)
+	}
+	if result := b.prepareKnowledgeDraft(text, scoped); result.Data != nil || !strings.Contains(result.Question, "เดบิตและเครดิต") {
+		t.Fatalf("scoped remap bypassed conflicting history: %+v", result)
 	}
 }
 

@@ -218,6 +218,31 @@ func (b *Brain) prepareKnowledgeDraft(text string, p draftProposal) knowledgeDra
 	}
 	d := p.Data
 	terms := draftTermsFor(text)
+	if p.Kind == "remap" {
+		from, to := strings.TrimSpace(p.ReplaceFrom), strings.TrimSpace(p.ReplaceTo)
+		d.FromAccount, d.ToAccount = strings.TrimSpace(d.FromAccount), strings.TrimSpace(d.ToAccount)
+		if (from != "" && d.FromAccount != "" && from != d.FromAccount) ||
+			(to != "" && d.ToAccount != "" && to != d.ToAccount) {
+			return ask("กรุณาระบุรหัสบัญชีเดิมและบัญชีใหม่ให้ชัดเจน")
+		}
+		if ruleSpecificity(d) > 0 {
+			p.Kind = "rule"
+			p.ReplaceFrom, p.ReplaceTo = firstNonEmpty(d.FromAccount, from), firstNonEmpty(d.ToAccount, to)
+		} else {
+			if terms.mentions("", "เฉพาะ") {
+				return ask("กรุณาระบุเงื่อนไขของบิลที่ต้องการเปลี่ยนบัญชี เช่น รหัสคู่ค้าและคำในรายละเอียดรายการ")
+			}
+			if (d.FromAccount == "" || d.ToAccount == "") && from != "" && to != "" {
+				// A scoped substitution uses the same pair of fields. Require explicit
+				// shop-wide intent before using them to complete a broader remap.
+				shopWide := terms.mentions("", "ทั้งกิจการ") || terms.mentions("", "ทั้งร้าน") || terms.mentions("", "ไม่จำกัดคู่ค้าหรือประเภทบิล")
+				if !shopWide {
+					return ask("ต้องการเปลี่ยนบัญชีเฉพาะบิลที่ตรงเงื่อนไข หรือแทนรหัสในคำแนะนำของทั้งกิจการ?")
+				}
+				d.FromAccount, d.ToAccount = from, to
+			}
+		}
+	}
 	var before []KnowledgeLine
 	switch p.Kind {
 	case "rule":
@@ -226,6 +251,14 @@ func (b *Brain) prepareKnowledgeDraft(text string, p draftProposal) knowledgeDra
 			d.BillType = "sale"
 		case "purchase", "purchases", "บิลซื้อ":
 			d.BillType = "purchase"
+		}
+		if d.PartyCode != "" && d.PartyKind == "" {
+			switch d.BillType {
+			case "purchase":
+				d.PartyKind = "creditor"
+			case "sale":
+				d.PartyKind = "debtor"
+			}
 		}
 		if d.PartyCode != "" && !b.explicitDraftParty(terms, d) {
 			return ask("บิลนี้เป็นของคู่ค้ารหัสไหนในทะเบียนของกิจการ?")
@@ -270,24 +303,6 @@ func (b *Brain) prepareKnowledgeDraft(text string, p draftProposal) knowledgeDra
 			}
 		}
 	case "remap":
-		if ruleSpecificity(d) > 0 {
-			return ask("ต้องการเปลี่ยนบัญชีเฉพาะบิลที่ตรงเงื่อนไข หรือแทนรหัสในคำแนะนำของทั้งกิจการ?")
-		}
-		from, to := strings.TrimSpace(p.ReplaceFrom), strings.TrimSpace(p.ReplaceTo)
-		d.FromAccount, d.ToAccount = strings.TrimSpace(d.FromAccount), strings.TrimSpace(d.ToAccount)
-		if (from != "" && d.FromAccount != "" && from != d.FromAccount) ||
-			(to != "" && d.ToAccount != "" && to != d.ToAccount) {
-			return ask("กรุณาระบุรหัสบัญชีเดิมและบัญชีใหม่ให้ชัดเจน")
-		}
-		if (d.FromAccount == "" || d.ToAccount == "") && from != "" && to != "" {
-			// A scoped substitution uses the same pair of fields. Require explicit
-			// shop-wide intent before using them to complete a broader remap.
-			shopWide := terms.mentions("", "ทั้งกิจการ") || terms.mentions("", "ทั้งร้าน") || terms.mentions("", "ไม่จำกัดคู่ค้าหรือประเภทบิล")
-			if !shopWide || terms.mentions("", "เฉพาะ") {
-				return ask("ต้องการเปลี่ยนบัญชีเฉพาะบิลที่ตรงเงื่อนไข หรือแทนรหัสในคำแนะนำของทั้งกิจการ?")
-			}
-			d.FromAccount, d.ToAccount = from, to
-		}
 		if !b.explicitRemapOrigin(terms, d.FromAccount) || !b.explicitDraftAccount(terms, d.ToAccount) {
 			return ask("กรุณาระบุรหัสบัญชีเดิมและบัญชีใหม่ให้ชัดเจน")
 		}
