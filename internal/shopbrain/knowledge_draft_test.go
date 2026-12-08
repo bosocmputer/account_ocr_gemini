@@ -75,6 +75,26 @@ func TestKnowledgeDraftSchemaKeepsAccountReplacementForRequestsWithoutBothSides(
 	}
 }
 
+func TestKnowledgeDraftValidatesExtractedRuleWithoutRepeatingProvidedFacts(t *testing.T) {
+	b := &Brain{chart: map[string]Account{
+		"11111": {Code: "11111", Name: "เงินสดในมือ"},
+		"41102": {Code: "41102", Name: "รายได้ยกเว้น VAT"},
+	}}
+	text := "บิลขายที่มีคำว่า SBQA-DRAFT-ONLY เดบิตบัญชี 11111 เครดิตบัญชี 41102 เริ่มวันที่ 3 ธันวาคม 2569"
+	p := draftProposal{Kind: "rule", Data: KnowledgeData{
+		Contains: "SBQA-DRAFT-ONLY", BillType: "sales", EffectiveDate: "2026-12-03",
+		Lines: []KnowledgeLine{{AccountCode: "11111", Side: "debit"}, {AccountCode: "41102", Side: "credit"}},
+	}}
+	result := b.prepareKnowledgeDraft(text, p)
+	if result.Data == nil || result.Data.BillType != "sale" || result.Data.Lines[0].Side != "D" || result.Data.Lines[1].Side != "C" {
+		t.Fatalf("explicit request should return a sale rule after normalizing extracted values: %+v", result)
+	}
+	p.Data.Lines = p.Data.Lines[:1]
+	if result := b.prepareKnowledgeDraft(text, p); result.Data != nil || !strings.Contains(result.Question, "เดบิตและเครดิต") {
+		t.Fatalf("missing credit must still require clarification: %+v", result)
+	}
+}
+
 func TestKnowledgeDraftReusesOnlyUnambiguousHistory(t *testing.T) {
 	m := MasterData{
 		Accounts:  []Account{{Code: "510", Name: "ค่าขนส่ง"}, {Code: "520", Name: "ค่าใช้จ่ายเบ็ดเตล็ด"}, {Code: "210", Name: "เจ้าหนี้การค้า"}, {Code: "110", Name: "เงินสด"}},
