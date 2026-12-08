@@ -228,8 +228,7 @@ func parseObservedAmount(name, value string) (int64, bool) {
 	value = strings.ReplaceAll(value, "−", "-")
 	deduction := name == "withholding" || name == "retention"
 	if deduction {
-		value = strings.TrimSpace(value)
-		value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "฿"), "บาท"))
+		value = stripBahtNotation(value)
 		if strings.HasPrefix(value, "(") && strings.HasSuffix(value, ")") {
 			value = value[1 : len(value)-1]
 		}
@@ -242,9 +241,7 @@ func parseObservedAmount(name, value string) (int64, bool) {
 }
 
 func parseSatang(value string) (int64, bool) {
-	value = strings.TrimSpace(thaiDigits(value))
-	value = strings.TrimSpace(strings.TrimPrefix(value, "฿"))
-	value = strings.TrimSpace(strings.TrimSuffix(value, "บาท"))
+	value = stripBahtNotation(thaiDigits(value))
 	parts := printedMoney.FindStringSubmatch(value)
 	if parts == nil {
 		return 0, false
@@ -263,6 +260,22 @@ func parseSatang(value string) (int64, bool) {
 		result = -result
 	}
 	return result, true
+}
+
+func stripBahtNotation(value string) string {
+	value = strings.ToUpper(strings.TrimSpace(value))
+	if after, ok := strings.CutPrefix(value, "THB"); ok {
+		value = after
+	} else {
+		value = strings.TrimPrefix(value, "฿")
+	}
+	value = strings.TrimSpace(value)
+	if before, ok := strings.CutSuffix(value, "THB"); ok {
+		value = before
+	} else {
+		value = strings.TrimSuffix(value, "บาท")
+	}
+	return strings.TrimSpace(value)
 }
 
 var thaiMonthName = []string{"มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"}

@@ -573,6 +573,27 @@ func TestDraftUsesExplicitTaxRatesWithoutShopHistory(t *testing.T) {
 	}
 }
 
+func TestReadWithholdingCertificateAcceptsPrintedTHBAmounts(t *testing.T) {
+	fields := map[string]Observed{
+		"document_type":    {State: ObservationFound, Text: "WITHHOLDING TAX CERTIFICATE (50 BIS)"},
+		"currency":         {State: ObservationFound, Text: "THB"},
+		"withholding":      {State: ObservationFound, Text: "THB 60.00"},
+		"withholding_base": {State: ObservationFound, Text: "2,000.00 THB"},
+	}
+	bill, facts, err := readBillFromPages("fixture", 1, func(int) (ExtractedPage, error) {
+		return ExtractedPage{Fields: fields}, nil
+	})
+	if err != nil || facts.amountConflict || observedSatang(bill.WHTSatang) != 6000 || observedSatang(facts.whtBase) != 200000 {
+		t.Fatalf("printed baht amounts should remain verifiable: %+v %+v %v", bill, facts, err)
+	}
+	if value, ok := parseObservedAmount("withholding", "THB (60.00)"); !ok || value != 6000 {
+		t.Fatalf("printed deduction in baht: amount %d, recognized %t", value, ok)
+	}
+	if _, ok := parseSatang("USD 60.00"); ok {
+		t.Fatal("a foreign currency must not be interpreted as baht")
+	}
+}
+
 func TestDraftUsesOnlyAnUnambiguousPrintedCounterpartyForItsDirection(t *testing.T) {
 	for _, tc := range []struct{ direction, secondSeller, want string }{
 		{"purchase", "ผู้ขาย", "ผู้ขาย"},
