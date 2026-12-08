@@ -17,6 +17,7 @@ import (
 type Store struct {
 	jobs            *mongo.Collection
 	batches         *mongo.Collection
+	providerCalls   *mongo.Collection
 	Logger          *slog.Logger
 	Instrumentation *Instrumentation
 }
@@ -24,7 +25,8 @@ type Store struct {
 func NewStore(db *mongo.Database) *Store {
 	// Lease observation and action revisions need the current queue state.
 	jobs := db.Collection("booking_jobs", options.Collection().SetReadPreference(readpref.Primary()))
-	return &Store{jobs: jobs, batches: db.Collection("booking_batches")}
+	return &Store{jobs: jobs, batches: db.Collection("booking_batches"),
+		providerCalls: db.Collection("booking_provider_calls", options.Collection().SetReadPreference(readpref.Primary()))}
 }
 
 func (s *Store) EnsureIndexes(ctx context.Context) error {
@@ -51,6 +53,12 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 	_, err = s.batches.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "submission_id", Value: 1}}, Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "batch_id", Value: 1}}, Options: options.Index().SetUnique(true)},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = s.providerCalls.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "shopid", Value: 1}, {Key: "job_id", Value: 1}},
 	})
 	return err
 }

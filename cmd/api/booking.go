@@ -68,6 +68,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		return noop
 	}
 	ocr.Logger = store.Logger
+	ocr.UsageStore = store
 	providers, telemetryErr := newBookingTelemetryProviders(setup)
 	if telemetryErr == nil && providers != nil {
 		store.Instrumentation, telemetryErr = booking.NewInstrumentation(providers.tracer, providers.meter)

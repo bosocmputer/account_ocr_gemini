@@ -52,6 +52,7 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.GET("/jobs/:id", h.job)
 	routes.PUT("/jobs/:id/grouping", h.grouping)
 	routes.GET("/jobs/:id/evidence", h.evidence)
+	routes.GET("/jobs/:id/usage", h.jobUsage)
 	routes.GET("/jobs/:id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft/versions", h.draftHistory)
@@ -356,6 +357,25 @@ func (h Handlers) batch(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, view)
+}
+
+func (h Handlers) jobUsage(c *gin.Context) {
+	shopID := c.Query("shopid")
+	if !h.allowed(c, shopID) {
+		return
+	}
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, shopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	operations, err := h.Store.providerUsage(ctx, shopID, job.ID)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"job_id": job.ID, "operations": operations})
 }
 
 func (h Handlers) allowed(c *gin.Context, shopID string) bool {

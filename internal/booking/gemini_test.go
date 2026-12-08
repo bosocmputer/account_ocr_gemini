@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/google/generative-ai-go/genai"
@@ -104,6 +105,52 @@ func TestGeminiOCRUsesStructuredFactsAndReportsProviderLimits(t *testing.T) {
 	var failure *ProcessingError
 	if !errors.As(err, &failure) || failure.Code != "provider_rate_limited" || !failure.Retryable {
 		t.Fatalf("429 was not reported as retryable: %v", err)
+	}
+}
+
+func TestGeminiUsageSurvivesAWorkerRestartAndShowsUnknownCosts(t *testing.T) {
+	store, ctx := testStore(t)
+	job := submitFixture(t, ctx, store, "shop-a", time.Now())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "limited-model") {
+			http.Error(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"lines\":[]}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":15,"candidatesTokenCount":25,"totalTokenCount":140}}`))
+	}))
+	defer server.Close()
+	client, err := genai.NewClient(ctx, option.WithEndpoint(server.URL), option.WithAPIKey("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ocr := GeminiOCR{client: client, model: "test-model", wait: func(context.Context) error { return nil }, UsageStore: store}
+	worker := context.WithValue(ctx, workerJobKey{}, job)
+	if _, err := ocr.ProposeBooking(worker, shopbrain.BookingBill{}, shopbrain.BookingAdvice{}); err != nil {
+		t.Fatal(err)
+	}
+	ocr.model = "limited-model"
+	if _, err := ocr.Extract(worker, Media{Type: "application/pdf", Data: testPDF()}); err == nil {
+		t.Fatal("expected a provider rate limit")
+	}
+	// A worker can stop before it receives a response or records any tokens.
+	if _, err := store.beginProviderCall(ctx, job, geminiReadOperation, "limited-model"); err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewStore(store.jobs.Database())
+	operations, err := reopened.providerUsage(ctx, job.Source.ShopID, job.ID)
+	if err != nil || len(operations) != 2 {
+		t.Fatalf("expected both operations on reopen: %+v %v", operations, err)
+	}
+	proposal, read := operations[0], operations[1]
+	if proposal.Operation != geminiProposalOperation || proposal.Model != "test-model" || proposal.Calls != 1 ||
+		proposal.CallsWithUsage != 1 || proposal.Unfinished != 0 || proposal.InputTokens != 100 ||
+		proposal.CachedInputTokens != 15 || proposal.OutputTokens != 25 || proposal.TotalTokens != 140 {
+		t.Fatalf("incorrect durable usage: %+v", proposal)
+	}
+	if read.Operation != geminiReadOperation || read.Calls != 2 || read.CallsWithUsage != 0 || read.Unfinished != 1 {
+		t.Fatalf("unknown costs should remain distinguishable from measured calls: %+v", read)
 	}
 }
 

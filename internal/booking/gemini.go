@@ -37,6 +37,7 @@ type GeminiOCR struct {
 	wait            func(context.Context) error
 	Instrumentation *Instrumentation
 	Logger          *slog.Logger
+	UsageStore      *Store
 }
 
 const (
@@ -163,10 +164,30 @@ func (ocr *GeminiOCR) requestJSON(ctx context.Context, operation, instructions s
 			trace.WithAttributes(attribute.String("gen_ai.operation.name", operation), attribute.String("gen_ai.provider.name", "google")))
 		defer span.End()
 	}
+	var callID string
+	job, workerCall := ctx.Value(workerJobKey{}).(Job)
+	if ocr.UsageStore != nil && workerCall {
+		recordCtx, stopRecord := context.WithTimeout(ctx, 2*time.Second)
+		id, err := ocr.UsageStore.beginProviderCall(recordCtx, job, operation, ocr.model)
+		stopRecord()
+		if err != nil {
+			return "", nil, &ProcessingError{Code: "provider_usage_store_unavailable", Retryable: true}
+		}
+		callID = id
+	}
 	res, err := model.GenerateContent(ctx, input)
 	var usage *genai.UsageMetadata
 	if res != nil {
 		usage = res.UsageMetadata
+	}
+	if callID != "" {
+		// Keep the provider outcome even when the worker's deadline expires.
+		recordCtx, stopRecord := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		recordErr := ocr.UsageStore.finishProviderCall(recordCtx, callID, usage)
+		stopRecord()
+		if recordErr != nil && ocr.Logger != nil {
+			ocr.Logger.WarnContext(ctx, "booking_provider_usage_unavailable", "job_id", job.ID, "operation", operation)
+		}
 	}
 	if operation == geminiProposalOperation {
 		ocr.logProposalUsage(ctx, usage)

@@ -55,6 +55,14 @@ func TestBookingPermissionsAreShopScoped(t *testing.T) {
 		if rec.Code != tt.code || strings.Contains(rec.Body.String(), "images-1") {
 			t.Fatalf("cross-shop lookup leaked job or status: %d %s", rec.Code, rec.Body)
 		}
+		usage := requestBooking(router, "GET", "/jobs/"+job.ID+"/usage?shopid="+tt.query, "shop-b", "")
+		if usage.Code != tt.code {
+			t.Fatalf("cross-shop usage lookup: %d %s", usage.Code, usage.Body)
+		}
+	}
+	usage := requestBooking(router, "GET", "/jobs/"+job.ID+"/usage?shopid=shop-a", "shop-a", "")
+	if usage.Code != http.StatusOK || !strings.Contains(usage.Body.String(), `"operations":[]`) {
+		t.Fatalf("an existing job without tracked calls should have an empty usage report: %d %s", usage.Code, usage.Body)
 	}
 	rec := requestBooking(router, "POST", "/jobs", "shop-b", `{"shopid":"shop-a","submission_id":"request-a","groups":[{"group_id":"images-1"}]}`)
 	if rec.Code != http.StatusForbidden {
