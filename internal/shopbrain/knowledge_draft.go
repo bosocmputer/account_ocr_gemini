@@ -273,6 +273,21 @@ func (b *Brain) prepareKnowledgeDraft(text string, p draftProposal) knowledgeDra
 		if ruleSpecificity(d) > 0 {
 			return ask("ต้องการเปลี่ยนบัญชีเฉพาะบิลที่ตรงเงื่อนไข หรือแทนรหัสในคำแนะนำของทั้งกิจการ?")
 		}
+		from, to := strings.TrimSpace(p.ReplaceFrom), strings.TrimSpace(p.ReplaceTo)
+		d.FromAccount, d.ToAccount = strings.TrimSpace(d.FromAccount), strings.TrimSpace(d.ToAccount)
+		if (from != "" && d.FromAccount != "" && from != d.FromAccount) ||
+			(to != "" && d.ToAccount != "" && to != d.ToAccount) {
+			return ask("กรุณาระบุรหัสบัญชีเดิมและบัญชีใหม่ให้ชัดเจน")
+		}
+		if (d.FromAccount == "" || d.ToAccount == "") && from != "" && to != "" {
+			// A scoped substitution uses the same pair of fields. Require explicit
+			// shop-wide intent before using them to complete a broader remap.
+			shopWide := terms.mentions("", "ทั้งกิจการ") || terms.mentions("", "ทั้งร้าน") || terms.mentions("", "ไม่จำกัดคู่ค้าหรือประเภทบิล")
+			if !shopWide || terms.mentions("", "เฉพาะ") {
+				return ask("ต้องการเปลี่ยนบัญชีเฉพาะบิลที่ตรงเงื่อนไข หรือแทนรหัสในคำแนะนำของทั้งกิจการ?")
+			}
+			d.FromAccount, d.ToAccount = from, to
+		}
 		if !b.explicitRemapOrigin(terms, d.FromAccount) || !b.explicitDraftAccount(terms, d.ToAccount) {
 			return ask("กรุณาระบุรหัสบัญชีเดิมและบัญชีใหม่ให้ชัดเจน")
 		}
@@ -371,10 +386,11 @@ func knowledgeDraftSchema(input draftContext) *genai.Schema {
 		"data": object(map[string]*genai.Schema{
 			"name": str, "text": str, "party_taxid": str, "party_code": str, "party_kind": enum("creditor", "debtor"),
 			"contains": str, "docformat": str, "bill_type": enum("purchase", "sale"), "effective_date": str,
-			"from_account": str, "to_account": str,
-			"lines": {Type: genai.TypeArray, Items: line},
-			"vat":   object(map[string]*genai.Schema{"vatrate": number}),
-			"wht":   object(map[string]*genai.Schema{"taxrate": number}),
+			"from_account": {Type: genai.TypeString, Description: "Old posting account code for the remap record"},
+			"to_account":   {Type: genai.TypeString, Description: "New posting account code for the remap record"},
+			"lines":        {Type: genai.TypeArray, Items: line},
+			"vat":          object(map[string]*genai.Schema{"vatrate": number}),
+			"wht":          object(map[string]*genai.Schema{"taxrate": number}),
 		}),
 	})
 	schema.Required = []string{"data"}

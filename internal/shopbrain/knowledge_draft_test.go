@@ -25,6 +25,34 @@ func TestKnowledgeDraftCanReplaceAFormerAccountFromThisShopsHistory(t *testing.T
 	}
 }
 
+func TestKnowledgeDraftValidatesRemapReturnedInReplacementFields(t *testing.T) {
+	b := &Brain{chart: map[string]Account{
+		"41101": {Code: "41101"},
+		"41102": {Code: "41102"},
+		"41999": {Code: "41999"},
+	}}
+	const text = "ตั้งแต่วันที่ 3 ธันวาคม 2569 ถ้าคำแนะนำลงบัญชีใช้บัญชี 41101 ให้ใช้บัญชี 41102 แทน โดยไม่จำกัดคู่ค้าหรือประเภทบิล"
+	proposal := draftProposal{Kind: "remap", ReplaceFrom: "41101", ReplaceTo: "41102", Data: KnowledgeData{EffectiveDate: "2026-12-03"}}
+	if draft := b.prepareKnowledgeDraft(text, proposal); draft.Data == nil || draft.Data.FromAccount != "41101" || draft.Data.ToAccount != "41102" {
+		t.Fatalf("expected the explicit shop-wide replacement to be recognized: %+v", draft)
+	}
+	if draft := b.prepareKnowledgeDraft("เฉพาะบิลค่าขนส่ง ใช้ 41102 แทน 41101 ตั้งแต่ 3 ธันวาคม 2569", proposal); draft.Data != nil || draft.Question == "" {
+		t.Fatalf("a scoped request must not become a shop-wide remap: %+v", draft)
+	}
+	for _, change := range []func(*draftProposal){
+		func(p *draftProposal) { p.Data.ToAccount = "41101" },
+		func(p *draftProposal) { p.ReplaceTo = "41999" },
+		func(p *draftProposal) { p.Data.Contains = "รายได้" },
+		func(p *draftProposal) { p.Data.EffectiveDate = "" },
+	} {
+		invalid := proposal
+		change(&invalid)
+		if draft := b.prepareKnowledgeDraft(text, invalid); draft.Data != nil || draft.Question == "" {
+			t.Fatalf("conflicting, invented, scoped or undated remap accepted: %+v", draft)
+		}
+	}
+}
+
 func TestKnowledgeDraftValidation(t *testing.T) {
 	b := &Brain{chart: map[string]Account{
 		"510": {Code: "510", Name: "ค่าขนส่ง"},
