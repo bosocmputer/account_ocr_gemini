@@ -278,14 +278,15 @@ func bookingHistoryScore(e entry, bill BookingBill, traits knowledgeBill, partyN
 	facts := knowledgeBillForEntry(e)
 	kind := paymentKind(facts.Description)
 	if facts.BillType != "" && facts.BillType != traits.BillType || payment != "" && kind != "" && payment != kind ||
-		traits.DocFormat != "" && facts.DocFormat != traits.DocFormat {
+		traits.DocFormat != "" && facts.DocFormat != "" && facts.DocFormat != traits.DocFormat {
 		return 0
 	}
 	matchParty := traits.TaxID != "" && traits.TaxID == facts.TaxID ||
 		traits.PartyCode != "" && traits.PartyCode == facts.PartyCode && facts.PartyKind == traits.PartyKind ||
 		partyName != "" && facts.PartyKind == traits.PartyKind && normalizeName(e.party.Name) == normalizeName(partyName)
 	matchItems := description != "" && description == bookingDescription(facts.Description)
-	if !matchParty && (!matchItems || facts.BillType == "" && traits.DocFormat == "") {
+	matchingFormat := traits.DocFormat != "" && traits.DocFormat == facts.DocFormat
+	if !matchParty && (!matchItems || facts.BillType == "" && !matchingFormat) {
 		return 0
 	}
 	score := 0
