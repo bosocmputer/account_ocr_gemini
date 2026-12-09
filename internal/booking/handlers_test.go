@@ -24,6 +24,34 @@ func requestBooking(router http.Handler, method, path, token, body string) *http
 	return rec
 }
 
+func TestBookingMembershipDoesNotBypassPostingPermission(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		disabled   bool
+	}{
+		{"posting disabled", "booking_post_disabled", true},
+		{"member cannot reserve a post", "forbidden", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := Handlers{
+				Authorize:        func(context.Context, string, string) error { return nil },
+				AuthorizePosting: func(context.Context, string, string) error { return ErrForbidden },
+				Ledger: func(context.Context, string, string) ([]LedgerJournal, error) {
+					t.Fatal("posting consulted the ledger")
+					return nil, nil
+				},
+				DisablePosting: tc.disabled,
+			}
+			router := gin.New()
+			router.POST("/billscan/api/v1/booking/jobs/:id/documents/:document_id/actions", h.documentAction)
+			res := requestBooking(router, http.MethodPost, "/jobs/job/documents/doc/actions", "staff-token", `{"shopid":"shop-a","action":"begin_save","expected_version":1,"journal":{}}`)
+			if res.Code != http.StatusForbidden || res.Body.String() != fmt.Sprintf(`{"error":%q}`, tc.code) {
+				t.Fatalf("expected %s, got %d %s", tc.code, res.Code, res.Body)
+			}
+		})
+	}
+}
+
 func TestBookingPermissionsAreShopScoped(t *testing.T) {
 	s, ctx := testStore(t)
 	job := submitFixture(t, ctx, s, "shop-a", time.Now().UTC())

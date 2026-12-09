@@ -23,6 +23,7 @@ const RoleOwner = 2
 var (
 	ErrUnauthorized  = errors.New("token missing, invalid or expired")
 	ErrNotOwner      = errors.New("only the shop owner can open the shop brain")
+	ErrNotMember     = errors.New("user cannot access the shop")
 	ErrNotConfigured = errors.New("MAIN_API_URL is not configured")
 )
 
@@ -40,8 +41,9 @@ type OwnerVerifier struct {
 }
 
 type verdict struct {
-	err error
-	at  time.Time
+	role int
+	err  error
+	at   time.Time
 }
 
 func NewOwnerVerifier(baseURL string) *OwnerVerifier {
@@ -63,11 +65,25 @@ type listShopResponse struct {
 // ErrUnauthorized for a bad token, ErrNotOwner otherwise. Only definite
 // answers are cached (keyed by a hash of the token, never the token itself).
 func (v *OwnerVerifier) Verify(ctx context.Context, token, shopID string) error {
+	role, err := v.shopRole(ctx, token, shopID)
+	if errors.Is(err, ErrNotMember) || (err == nil && role != RoleOwner) {
+		return ErrNotOwner
+	}
+	return err
+}
+
+// VerifyMember checks only the caller's access to the requested shop.
+func (v *OwnerVerifier) VerifyMember(ctx context.Context, token, shopID string) error {
+	_, err := v.shopRole(ctx, token, shopID)
+	return err
+}
+
+func (v *OwnerVerifier) shopRole(ctx context.Context, token, shopID string) (int, error) {
 	if strings.TrimSpace(v.BaseURL) == "" {
-		return ErrNotConfigured
+		return 0, ErrNotConfigured
 	}
 	if token == "" || shopID == "" {
-		return ErrUnauthorized
+		return 0, ErrUnauthorized
 	}
 	h := sha256.Sum256([]byte(token))
 	key := hex.EncodeToString(h[:]) + "|" + shopID
@@ -75,60 +91,57 @@ func (v *OwnerVerifier) Verify(ctx context.Context, token, shopID string) error 
 	v.mu.Lock()
 	if c, ok := v.cache[key]; ok && time.Since(c.at) < v.TTL {
 		v.mu.Unlock()
-		return c.err
+		return c.role, c.err
 	}
 	v.mu.Unlock()
 
-	err := v.ask(ctx, token, shopID)
-	if err == nil || errors.Is(err, ErrNotOwner) || errors.Is(err, ErrUnauthorized) {
+	role, err := v.ask(ctx, token, shopID)
+	if err == nil || errors.Is(err, ErrNotMember) || errors.Is(err, ErrUnauthorized) {
 		v.mu.Lock()
-		v.cache[key] = verdict{err: err, at: time.Now()}
+		v.cache[key] = verdict{role: role, err: err, at: time.Now()}
 		v.mu.Unlock()
 	}
-	return err
+	return role, err
 }
 
-func (v *OwnerVerifier) ask(ctx context.Context, token, shopID string) error {
+func (v *OwnerVerifier) ask(ctx context.Context, token, shopID string) (int, error) {
 	base := strings.TrimRight(v.BaseURL, "/")
 	for page := 1; page <= 50; page++ {
 		u := fmt.Sprintf("%s/list-shop?page=%d&limit=100", base, page)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
 		propagateTraceParent(req)
 		resp, err := v.Client.Do(req)
 		if err != nil {
-			return fmt.Errorf("main API unreachable: %w", redactURL(err))
+			return 0, fmt.Errorf("main API unreachable: %w", redactURL(err))
 		}
 		var body listShopResponse
 		decodeErr := json.NewDecoder(resp.Body).Decode(&body)
 		resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-			return ErrUnauthorized
+			return 0, ErrUnauthorized
 		case resp.StatusCode != http.StatusOK:
-			return fmt.Errorf("main API list-shop answered %d", resp.StatusCode)
+			return 0, fmt.Errorf("main API list-shop answered %d", resp.StatusCode)
 		case decodeErr != nil:
-			return fmt.Errorf("main API list-shop: %w", decodeErr)
+			return 0, fmt.Errorf("main API list-shop: %w", decodeErr)
 		case !body.Success:
-			return ErrUnauthorized
+			return 0, ErrUnauthorized
 		}
 		for _, s := range body.Data {
 			if s.ShopID == shopID {
-				if s.Role == RoleOwner {
-					return nil
-				}
-				return ErrNotOwner
+				return s.Role, nil
 			}
 		}
 		if len(body.Data) == 0 || page >= body.Pagination.TotalPage {
-			return ErrNotOwner
+			return 0, ErrNotMember
 		}
 	}
-	return ErrNotOwner
+	return 0, ErrNotMember
 }
 
 // redactURL keeps the transport error but drops the URL query from it.

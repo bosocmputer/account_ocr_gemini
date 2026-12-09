@@ -22,7 +22,7 @@ import (
 func fakeMainAPI(t *testing.T, calls *int32) *httptest.Server {
 	t.Helper()
 	pages := map[string]string{
-		"1": `{"success":true,"data":[{"shopid":"OWNED","role":2},{"shopid":"ADMIN","role":1}],"pagination":{"totalPage":2}}`,
+		"1": `{"success":true,"data":[{"shopid":"OWNED","role":2},{"shopid":"ADMIN","role":1},{"shopid":"STAFF","role":0}],"pagination":{"totalPage":2}}`,
 		"2": `{"success":true,"data":[{"shopid":"OWNED_P2","role":2}],"pagination":{"totalPage":2}}`,
 	}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,6 +38,31 @@ func fakeMainAPI(t *testing.T, calls *int32) *httptest.Server {
 		}
 		fmt.Fprint(w, pages[r.URL.Query().Get("page")])
 	}))
+}
+
+func TestBookingMembershipDoesNotGrantShopOwnership(t *testing.T) {
+	var calls int32
+	srv := fakeMainAPI(t, &calls)
+	defer srv.Close()
+	v := NewOwnerVerifier(srv.URL)
+	ctx := context.Background()
+	for _, shop := range []string{"ADMIN", "STAFF"} {
+		if err := v.VerifyMember(ctx, "good-token", shop); err != nil {
+			t.Fatalf("member of %s was denied booking: %v", shop, err)
+		}
+		if err := v.Verify(ctx, "good-token", shop); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("member of %s was granted owner access: %v", shop, err)
+		}
+	}
+	if err := v.VerifyMember(ctx, "good-token", "OWNED_P2"); err != nil {
+		t.Fatalf("owner on second page was denied booking: %v", err)
+	}
+	if err := v.VerifyMember(ctx, "good-token", "OTHER_SHOP"); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("unrelated shop was not denied: %v", err)
+	}
+	if err := v.VerifyMember(ctx, "bad-token", "STAFF"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("invalid session was not denied: %v", err)
+	}
 }
 
 func TestOwnerVerifier(t *testing.T) {

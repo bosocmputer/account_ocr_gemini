@@ -28,6 +28,7 @@ type ResolveSources func(context.Context, string, []string) (map[string]Source, 
 type Handlers struct {
 	Store               *Store
 	Authorize           func(context.Context, string, string) error
+	AuthorizePosting    func(context.Context, string, string) error
 	Resolve             ResolveSources
 	ReviewActor         func(context.Context, string) (string, error)
 	ReviewAccounts      func(context.Context, string) ([]shopbrain.Account, error)
@@ -379,6 +380,10 @@ func (h Handlers) jobUsage(c *gin.Context) {
 }
 
 func (h Handlers) allowed(c *gin.Context, shopID string) bool {
+	return authorizeShop(c, shopID, h.Authorize)
+}
+
+func authorizeShop(c *gin.Context, shopID string, verify func(context.Context, string, string) error) bool {
 	if !identifier.MatchString(shopID) {
 		writeError(c, ErrInput)
 		return false
@@ -388,7 +393,7 @@ func (h Handlers) allowed(c *gin.Context, shopID string) bool {
 		writeError(c, ErrUnauthenticated)
 		return false
 	}
-	if err := h.Authorize(c.Request.Context(), strings.TrimSpace(token), shopID); err != nil {
+	if err := verify(c.Request.Context(), strings.TrimSpace(token), shopID); err != nil {
 		writeError(c, err)
 		return false
 	}

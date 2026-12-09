@@ -24,7 +24,7 @@ type bookingProcessor struct {
 }
 
 // registerBooking enables the booking pilot on explicit configuration.
-// It authorizes through the existing shop-owner contract.
+// It authorizes booking work through the main API's shop membership list.
 func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier, brain *shopbrain.Service, knowledge shopbrain.KnowledgeStore) func() {
 	noop := func() {}
 	if os.Getenv("BOOKING_ENABLED") != "true" {
@@ -115,15 +115,10 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 		AttachmentReader:    reader,
 		OnLedgerConfirmed:   brain.InvalidateShop,
 		Authorize: func(ctx context.Context, token, shopID string) error {
-			err := verifier.Verify(ctx, token, shopID)
-			switch {
-			case errors.Is(err, shopbrain.ErrNotOwner):
-				return booking.ErrForbidden
-			case errors.Is(err, shopbrain.ErrUnauthorized):
-				return booking.ErrUnauthenticated
-			default:
-				return err
-			}
+			return bookingPermission(verifier.VerifyMember(ctx, token, shopID))
+		},
+		AuthorizePosting: func(ctx context.Context, token, shopID string) error {
+			return bookingPermission(verifier.Verify(ctx, token, shopID))
 		},
 	}
 	handlers.Register(router.Group("/api/v1/booking"))
@@ -151,5 +146,16 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 			}
 		}
 		disconnect()
+	}
+}
+
+func bookingPermission(err error) error {
+	switch {
+	case errors.Is(err, shopbrain.ErrNotMember), errors.Is(err, shopbrain.ErrNotOwner):
+		return booking.ErrForbidden
+	case errors.Is(err, shopbrain.ErrUnauthorized):
+		return booking.ErrUnauthenticated
+	default:
+		return err
 	}
 }
