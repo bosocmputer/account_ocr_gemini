@@ -6,11 +6,35 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/booking"
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 )
+
+func TestPrepareHoldoutLimitsOriginalsToAllowedGroups(t *testing.T) {
+	allowed, err := parseHoldoutGroups("approved-a, approved-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	journals := []shopbrain.Journal{{DocumentRef: "outside"}, {DocumentRef: "approved-b"}, {DocumentRef: "approved-b-copy"}, {DocumentRef: "approved-a"}}
+	var groups []string
+	for _, journal := range holdoutReviewDocuments(journals, allowed) {
+		groups = append(groups, journal.DocumentRef)
+	}
+	if !slices.Equal(groups, []string{"approved-b", "approved-a"}) {
+		t.Fatalf("unexpected review groups: %v", groups)
+	}
+	if len(holdoutReviewDocuments(journals, nil)) != len(journals) {
+		t.Fatal("unscoped preparation must keep its current selection")
+	}
+	for _, invalid := range []string{"", "approved-a,", "approved-a, approved-a", "approved a"} {
+		if _, err := parseHoldoutGroups(invalid); err == nil {
+			t.Fatalf("accepted invalid group scope %q", invalid)
+		}
+	}
+}
 
 func TestPrepareHoldoutPrefersUncoveredCases(t *testing.T) {
 	candidates := []candidateForReview{

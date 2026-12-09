@@ -41,6 +41,12 @@ func main() {
 	partialReview := flag.Bool("holdout-partial-review", false, "allow offline replay to score a reviewed subset of the capture")
 	geminiRates := flag.String("holdout-gemini-usd-per-million", "", "optional offline price estimate: input,cached input,output USD per million tokens for the captured model and tier")
 	prepare := flag.String("prepare-holdout", "", "write private originals and review labels to a new directory without calling Gemini")
+	var reviewGroups map[string]struct{}
+	flag.Func("holdout-groups", "limit prepared originals to the listed comma-separated group IDs in one shop", func(value string) error {
+		var err error
+		reviewGroups, err = parseHoldoutGroups(value)
+		return err
+	})
 	holdoutKind := flag.String("holdout-kind", "", "limit prepared originals to credit_note or debit_note")
 	pageLimit := flag.Int("holdout-pages", 0, "maximum original pages to prepare or Gemini OCR calls to make")
 	holdoutDocuments := flag.Int("holdout-documents-per-shop", 2, "maximum documents to prepare per shop")
@@ -65,6 +71,9 @@ func main() {
 
 	if *holdoutKind != "" && (*prepare == "" || (*holdoutKind != holdoutCreditNote && *holdoutKind != holdoutDebitNote)) {
 		log.Fatal("-holdout-kind requires -prepare-holdout and credit_note or debit_note")
+	}
+	if reviewGroups != nil && (*prepare == "" || strings.TrimSpace(*shops) == "" || strings.Contains(*shops, ",")) {
+		log.Fatal("-holdout-groups requires -prepare-holdout and exactly one shop")
 	}
 	if (*capture != "" || *replay != "") && *evaluate == "" {
 		log.Fatal("-capture-holdout and -replay-holdout require -evaluate-holdout")
@@ -124,7 +133,7 @@ func main() {
 
 	ids := strings.Split(*shops, ",")
 	if *prepare != "" {
-		if err := prepareBookingHoldout(*prepare, ids, cutoff, *pageLimit, *holdoutDocuments, *holdoutChecks, *holdoutKind); err != nil {
+		if err := prepareBookingHoldout(*prepare, ids, cutoff, *pageLimit, *holdoutDocuments, *holdoutChecks, *holdoutKind, reviewGroups); err != nil {
 			log.Fatal(err)
 		}
 		return

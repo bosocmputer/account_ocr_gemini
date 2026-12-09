@@ -51,7 +51,33 @@ func holdoutCatalog() (*booking.Catalog, error) {
 	return booking.NewCatalog(storage.GetMongoDB().Collection(collection), host), nil
 }
 
-func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, perShop, checks int, kind string) error {
+func parseHoldoutGroups(value string) (map[string]struct{}, error) {
+	groups := make(map[string]struct{})
+	for _, raw := range strings.Split(value, ",") {
+		id := strings.TrimSpace(raw)
+		_, duplicate := groups[id]
+		if duplicate || len(strings.Fields(id)) != 1 {
+			return nil, errors.New("expected distinct, non-empty group IDs without spaces")
+		}
+		groups[id] = struct{}{}
+	}
+	return groups, nil
+}
+
+func holdoutReviewDocuments(journals []shopbrain.Journal, allowed map[string]struct{}) []shopbrain.Journal {
+	if allowed == nil {
+		return journals
+	}
+	selected := make([]shopbrain.Journal, 0, len(allowed))
+	for _, journal := range journals {
+		if _, ok := allowed[journal.DocumentRef]; ok {
+			selected = append(selected, journal)
+		}
+	}
+	return selected
+}
+
+func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, perShop, checks int, kind string, allowedGroups map[string]struct{}) error {
 	catalog, err := holdoutCatalog()
 	if err != nil {
 		return err
@@ -83,7 +109,7 @@ func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, pe
 		if pages%remainingShops != 0 {
 			allocation++
 		}
-		shop, report, err := prepareReviewShop(ctx, out, catalog, fetcher, shopID, cutoff, index+1, allocation, perShop, checks, kind)
+		shop, report, err := prepareReviewShop(ctx, out, catalog, fetcher, shopID, cutoff, index+1, allocation, perShop, checks, kind, allowedGroups)
 		if err != nil {
 			return err
 		}
@@ -111,7 +137,7 @@ func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, pe
 	return nil
 }
 
-func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog, fetcher *booking.BlobFetcher, shopID string, cutoff time.Time, order, limit, perShop, checks int, kind string) (evaluationShop, holdoutPreparation, error) {
+func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog, fetcher *booking.BlobFetcher, shopID string, cutoff time.Time, order, limit, perShop, checks int, kind string, allowedGroups map[string]struct{}) (evaluationShop, holdoutPreparation, error) {
 	sample := evaluationShop{ID: shopID, Cutoff: cutoff.Format(time.DateOnly)}
 	report := holdoutPreparation{Shop: order, AdjustmentHints: map[string]int{}, Adjustments: map[string]int{}, Coverage: map[string]int{}, Skipped: map[string]int{}}
 	journals, groups, decodeErrors, err := shopbrain.LoadJournals(ctx, shopID)
@@ -119,15 +145,16 @@ func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog
 		return sample, report, fmt.Errorf("shop %d: could not read complete journal and document metadata", order)
 	}
 	selection := shopbrain.SelectBookingHoldout(journals, groups, cutoff)
-	report.Candidates = len(selection.Documents)
+	documents := holdoutReviewDocuments(selection.Documents, allowedGroups)
+	report.Candidates = len(documents)
 	master, masterErrors, err := shopbrain.LoadMaster(ctx, shopID)
 	if err != nil || masterErrors != 0 {
 		return sample, report, fmt.Errorf("shop %d: could not read document formats", order)
 	}
 	formats := adjustmentHoldoutFormats(master.Templates)
 	adjustments := make(map[string]string)
-	ids := make([]string, 0, len(selection.Documents))
-	for _, journal := range selection.Documents {
+	ids := make([]string, 0, len(documents))
+	for _, journal := range documents {
 		metadata := []string{journal.AccountDescription}
 		for _, ref := range groups[journal.DocumentRef].ImageReferences {
 			metadata = append(metadata, ref.Name)
@@ -148,7 +175,7 @@ func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog
 	}
 	report.Resolved = len(resolved)
 	candidates := make([]candidateForReview, 0, len(resolved))
-	for _, journal := range selection.Documents {
+	for _, journal := range documents {
 		if _, ok := resolved[journal.DocumentRef]; !ok {
 			continue
 		}
