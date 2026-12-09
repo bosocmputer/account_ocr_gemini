@@ -20,6 +20,7 @@ type billRead struct {
 	whtBase, vatBase, vatExempt           *int64
 	vatRate, whtRate                      printedTaxRate
 	netPayable, retention                 *int64
+	voucherGrossCalculated                bool
 	adjustment                            AdjustmentEvidence
 	payment                               PaymentEvidence
 	printedDate                           string
@@ -139,7 +140,59 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 	facts.netPayable, facts.retention = amounts["net_payable"], amounts["retention"]
 	facts.payment.Date = bill.Date
 	facts.printedDate = values["document_date"]
+	if isPaymentVoucher(bill.DocumentType) {
+		normalizePaymentVoucher(&bill, &facts)
+	}
 	return bill, facts, nil
+}
+
+func isPaymentVoucher(title string) bool {
+	switch strings.ToLower(strings.Join(strings.Fields(title), "")) {
+	case "ใบสำคัญจ่าย", "paymentvoucher":
+		return true
+	}
+	return false
+}
+
+var voucherWithholdingRate = regexp.MustCompile(`(?:ภาษี\s*)?หัก\s*ณ\.?\s*ที่\s*จ่าย\s*([0-9]{1,3}(?:\.[0-9]{1,2})?)\s*%`)
+
+func normalizePaymentVoucher(bill *shopbrain.BookingBill, facts *billRead) {
+	// The voucher header names the payer; "จ่ายให้" names the payee.
+	// In OCR evidence these are stored in issuer (seller) and recipient (buyer) order.
+	bill.SellerName, bill.BuyerName = bill.BuyerName, bill.SellerName
+	bill.SellerTaxID, bill.BuyerTaxID = bill.BuyerTaxID, bill.SellerTaxID
+	facts.sellerNameConflict, facts.buyerNameConflict = facts.buyerNameConflict, facts.sellerNameConflict
+	if facts.mixed || facts.unreadable || facts.amountConflict || facts.vatUnclear || facts.withholdingUnclear ||
+		observedSatang(bill.VATSatang) != 0 || observedSatang(facts.retention) != 0 || bill.SubtotalSatang == nil {
+		return
+	}
+	gross, wht := *bill.SubtotalSatang, observedSatang(bill.WHTSatang)
+	if gross <= 0 || wht <= 0 || wht >= gross {
+		return
+	}
+	net := gross - wht
+	// Older evidence sometimes stored the printed bottom-line (net) as total.
+	// Correct it only when it exactly reconciles with the printed subtotal and deduction.
+	if facts.netPayable == nil && facts.totalReported && bill.TotalSatang == net {
+		facts.netPayable = &net
+		bill.TotalSatang, facts.voucherGrossCalculated = gross, true
+	} else if facts.netPayable != nil && *facts.netPayable == net && !facts.totalReported {
+		bill.TotalSatang, facts.voucherGrossCalculated = gross, true
+	} else if bill.TotalSatang != gross || facts.netPayable != nil && *facts.netPayable != net {
+		facts.amountConflict = true
+		return
+	}
+	if facts.whtMultiple {
+		return
+	}
+	if facts.whtRate.value == nil && !facts.whtRate.unclear {
+		for _, match := range voucherWithholdingRate.FindAllStringSubmatch(thaiDigits(bill.Description), -1) {
+			facts.whtRate.observe(Observed{State: ObservationFound, Text: match[1]})
+		}
+	}
+	if rate := facts.whtRate.rate(0); facts.whtBase == nil && rate > 0 && int64(math.Round(float64(gross)*rate/100)) == wht {
+		facts.whtBase = &gross
+	}
 }
 
 var taxPercentage = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,2})?$`)
@@ -181,6 +234,9 @@ func (r printedTaxRate) rate(history float64) float64 {
 func groupingDocumentRole(title string) string {
 	if action := relatedAction(title); action != "" {
 		return action
+	}
+	if isPaymentVoucher(title) {
+		return "payment_voucher"
 	}
 	name := strings.ToLower(title)
 	if strings.Contains(name, "ใบกำกับภาษี") || strings.Contains(name, "ใบแจ้งหนี้") ||

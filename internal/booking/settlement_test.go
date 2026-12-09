@@ -7,6 +7,68 @@ import (
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 )
 
+func TestPaymentVoucherSeparatesPayerPayeeAndGrossFromNet(t *testing.T) {
+	for _, tc := range []struct {
+		name, total, net   string
+		wantGross, wantNet int64
+	}{
+		{"legacy evidence placed net in total", "4,750.00", "", 500000, 475000},
+		{"net explicitly recorded", "", "4,750.00", 500000, 475000},
+		{"different amount cannot be reconciled", "4,700.00", "", 470000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := fixtureExtractedPage()
+			page.Fields = map[string]Observed{}
+			for key, value := range map[string]string{
+				"document_type": "ใบสำคัญจ่าย", "seller_name": "บริษัทผู้จ่าย", "seller_tax_id": "0123456789123",
+				"buyer_name": "ผู้รับเงิน", "buyer_tax_id": "0123456789000", "subtotal": "5,000.00",
+				"withholding": "(250.00)", "items": "ค่าเช่ายานพาหนะ 5,000.00\nหัก ณ ที่จ่าย 5% (250.00)",
+				"total": tc.total, "net_payable": tc.net,
+			} {
+				if value != "" {
+					page.Fields[key] = Observed{State: ObservationFound, Text: value}
+				}
+			}
+			bill, facts, err := readBillFromPages("group", 1, func(int) (ExtractedPage, error) { return page, nil })
+			if err != nil || bill.BuyerName != "บริษัทผู้จ่าย" || bill.BuyerTaxID != "0123456789123" || bill.SellerName != "ผู้รับเงิน" {
+				t.Fatalf("incorrect voucher roles: %+v, %v", bill, err)
+			}
+			if bill.TotalSatang != tc.wantGross || observedSatang(facts.netPayable) != tc.wantNet {
+				t.Fatalf("wrong voucher settlement: %+v, %+v", bill, facts)
+			}
+			if tc.wantNet != 0 && (facts.whtRate.rate(0) != 5 || observedSatang(facts.whtBase) != 500000) {
+				t.Fatalf("printed withholding was not reconciled: %+v", facts)
+			}
+			if tc.wantNet == 0 && !facts.amountConflict {
+				t.Fatal("the mismatched total must require review")
+			}
+		})
+	}
+}
+
+func TestPaymentVoucherProposalMustCarryPrintedWithholding(t *testing.T) {
+	wht := int64(25000)
+	bill := shopbrain.BookingBill{DocumentType: "ใบสำคัญจ่าย", TotalSatang: 500000, WHTSatang: &wht, Description: "ค่าเช่ารถ"}
+	advice := shopbrain.BookingAdvice{Direction: "purchase", Candidates: []shopbrain.CodeName{
+		{Code: "expense", Name: "ค่าเช่ารถ", Category: 5},
+		{Code: "cash", Name: "เงินสดในมือ", Category: 1},
+		{Code: "tax", Name: "ภาษีหัก ณ ที่จ่ายค้างจ่าย", Category: 2},
+	}}
+	if applyFallback(&advice, []shopbrain.BookingLine{
+		{Code: "expense", Side: "D", AmountSatang: 500000},
+		{Code: "cash", Side: "C", AmountSatang: 500000},
+	}, bill) {
+		t.Fatal("accepted a proposal that credited the gross to cash")
+	}
+	if !applyFallback(&advice, []shopbrain.BookingLine{
+		{Code: "expense", Side: "D", AmountSatang: 500000},
+		{Code: "cash", Side: "C", AmountSatang: 475000},
+		{Code: "tax", Side: "C", AmountSatang: 25000},
+	}, bill) {
+		t.Fatal("rejected a proposal with reconciled net cash and withholding")
+	}
+}
+
 func TestBookingKeepsTaxableGrossAndNetPayableSeparate(t *testing.T) {
 	p := fixtureExtractedPage()
 	for name, value := range map[string]string{

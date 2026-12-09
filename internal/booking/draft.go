@@ -81,6 +81,7 @@ type DraftService struct {
 	LoadAccounts         func(context.Context, string) ([]shopbrain.Account, error)
 	LoadSelectedAccounts func(context.Context, string, []string) ([]shopbrain.Account, error)
 	Fallback             func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error)
+	RefreshEvidence      func(context.Context, Source) (string, error)
 }
 
 func (s *Store) draftsCollection() *mongo.Collection {
@@ -212,7 +213,7 @@ func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shop
 	}
 	draft.DocumentDate, draft.PrintedDate = bill.Date, facts.printedDate
 	if facts.netPayable != nil || facts.retention != nil {
-		draft.Settlement = &SettlementReview{NetPayable: facts.netPayable, Retention: facts.retention}
+		draft.Settlement = &SettlementReview{NetPayable: facts.netPayable, Retention: facts.retention, GrossCalculated: facts.voucherGrossCalculated}
 		if related == "" && !facts.mixed && !facts.unreadable && !facts.amountConflict && !facts.vatUnclear && !facts.withholdingUnclear {
 			if gross := facts.reconciledGross(bill); gross > 0 {
 				bill.TotalSatang, draft.Settlement.GrossCalculated = gross, true
@@ -458,7 +459,11 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 	for _, account := range advice.Candidates {
 		chart[account.Code] = account
 	}
-	var proposedVAT int64
+	var proposedVAT, voucherWithholding int64
+	requiredVoucherWithholding := int64(0)
+	if isPaymentVoucher(bill.DocumentType) && advice.Direction == "purchase" {
+		requiredVoucherWithholding = observedSatang(bill.WHTSatang)
+	}
 	needsPurchaseDebit := advice.Direction == "purchase" && strings.TrimSpace(bill.Description) != ""
 	paidCash := advice.Direction == "purchase" && explicitCashSettlement(bill)
 	purchaseDebitFound := false
@@ -471,6 +476,9 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 		lines[i].Name = account.Name
 		differentAccount = differentAccount || lines[i].Code != lines[0].Code
 		compactName := strings.ReplaceAll(account.Name, " ", "")
+		if requiredVoucherWithholding > 0 && lines[i].Side == "C" && account.Category == 2 && strings.Contains(compactName, "หักณที่จ่าย") {
+			voucherWithholding += lines[i].AmountSatang
+		}
 		if paidCash && lines[i].Side == "C" && strings.Contains(compactName, "เจ้าหนี้") && !strings.Contains(compactName, "ภาษี") {
 			return false
 		}
@@ -488,7 +496,8 @@ func applyFallback(advice *shopbrain.BookingAdvice, lines []shopbrain.BookingLin
 			proposedVAT += lines[i].AmountSatang
 		}
 	}
-	if !differentAccount || needsPurchaseDebit && !purchaseDebitFound || proposedVAT != 0 && proposedVAT != observedSatang(bill.VATSatang) {
+	if !differentAccount || needsPurchaseDebit && !purchaseDebitFound || proposedVAT != 0 && proposedVAT != observedSatang(bill.VATSatang) ||
+		voucherWithholding != requiredVoucherWithholding {
 		return false
 	}
 	advice.Source, advice.Lines = DraftAI, lines

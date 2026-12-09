@@ -201,8 +201,12 @@ func (s *Store) Advance(ctx context.Context, lease Lease, resultID string, now t
 			if resultID != recalc.DraftID {
 				return ErrInput
 			}
+			draft, err := s.GetDraft(ctx, lease.Job.Source.ShopID, resultID)
+			if err != nil {
+				return err
+			}
 			return s.transition(ctx, lease, now, StatusCompleted, "draft_recalculated", resultID, bson.M{
-				"draft_heads." + recalc.RootID: resultID, "status": StatusCompleted,
+				"draft_heads." + recalc.RootID: resultID, "status": StatusCompleted, "evidence_id": draft.EvidenceID,
 			}, bson.M{"lease_until": "", "recalculation": ""})
 		}
 		return s.transition(ctx, lease, now, StatusCompleted, "", resultID, bson.M{

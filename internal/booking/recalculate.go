@@ -122,6 +122,25 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
+	previous, err := s.Store.GetDraft(ctx, job.Source.ShopID, recalc.PreviousID)
+	if err != nil {
+		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+	}
+	// Re-read only old, ungrouped vouchers whose previous proposal could not
+	// be used. This preserves old versions and avoids a new OCR call on normal revisions.
+	if s.RefreshEvidence != nil && evidence.Schema != evidenceSchemaVersion &&
+		job.Grouping == nil && len(evidence.Pages) == 1 &&
+		isPaymentVoucher(previous.DocumentType) && previous.Reason == "no_valid_proposal" {
+		evidenceID, err := s.RefreshEvidence(ctx, job.Source)
+		if err != nil {
+			return "", err
+		}
+		refreshed, err := s.Store.GetEvidence(ctx, job.Source.ShopID, evidenceID)
+		if err != nil || refreshed.Source != job.Source || len(refreshed.Pages) != 1 {
+			return "", &ProcessingError{Code: "draft_evidence_missing"}
+		}
+		evidence = refreshed
+	}
 	if job.Grouping != nil {
 		var ordinals []int
 		for _, document := range job.Grouping.Documents {
@@ -146,10 +165,6 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 	if recalc.ConfirmedDate != "" {
 		draft.DateConfirmation = &DocumentDateConfirmation{Date: recalc.ConfirmedDate, Actor: recalc.Actor}
 	} else {
-		previous, err := s.Store.GetDraft(ctx, job.Source.ShopID, recalc.PreviousID)
-		if err != nil {
-			return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
-		}
 		draft.DateConfirmation = previous.DateConfirmation
 	}
 	return draft.ID, s.computeDraft(ctx, evidence, draft, recalc.DocumentID, job.Grouping != nil)

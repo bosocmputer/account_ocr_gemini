@@ -17,7 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const evidenceSchemaVersion = "7"
+const evidenceSchemaVersion = "8"
 
 const (
 	ObservationFound    = "found"
