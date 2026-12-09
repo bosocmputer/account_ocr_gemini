@@ -167,12 +167,31 @@ func TestHandlersEnforceOwner(t *testing.T) {
 	}{
 		{"/shop-brain?shopid=OWNED", "", 401},
 		{"/shop-brain?shopid=OWNED", "bad-token", 401},
-		{"/shop-brain?shopid=ADMIN", "good-token", 403},
+		{"/shop-brain?shopid=ADMIN&refresh=1", "good-token", 403},
+		{"/shop-brain?shopid=SOMEONE_ELSE", "good-token", 403},
+		{"/shop-brain/export?shopid=STAFF&format=json", "good-token", 403},
 		{"/shop-brain/export?shopid=SOMEONE_ELSE&format=json", "good-token", 403},
 		{"/shop-brain", "good-token", 400},
 	} {
 		if w := do(r, c.url, c.token); w.Code != c.code {
 			t.Errorf("%s token=%q: got %d want %d (%s)", c.url, c.token, w.Code, c.code, w.Body.String())
+		}
+	}
+}
+
+func TestShopMembersReceiveOnlyGraphView(t *testing.T) {
+	r, done := testHandlers(t)
+	defer done()
+	for _, shop := range []string{"ADMIN", "STAFF"} {
+		w := do(r, "/shop-brain?shopid="+shop, "good-token")
+		body := w.Body.String()
+		if w.Code != 200 || !strings.Contains(body, `"manage":false`) || !strings.Contains(body, `"patterns":[`) {
+			t.Fatalf("shop %s: status %d, body %s", shop, w.Code, body)
+		}
+		for _, key := range []string{"promptshopinfo", "promptdescription", "bookbanks", "backtest", "journal_index", "example_images"} {
+			if strings.Contains(body, `"`+key+`"`) {
+				t.Errorf("graph view for %s includes %s", shop, key)
+			}
 		}
 	}
 }
