@@ -84,6 +84,33 @@ func bookingBillFixture() BookingBill {
 	}
 }
 
+func TestBookingHistoryUsesOriginalDateAndSkipsIncompleteEntries(t *testing.T) {
+	m, _, images := fixture()
+	payee := creditor("C1", "0105500000001")
+	incomplete := purchase("empty-september", 30, payee, "51212", 100)
+	incomplete.DocumentRef = "empty-source"
+	incomplete.DocDate = time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	incomplete.OriginalDate = time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC)
+	incomplete.Details = nil
+	complete := purchase("september", 30, payee, "51212", 100)
+	complete.DocumentRef, complete.DocDate, complete.OriginalDate = "september-source", incomplete.DocDate, incomplete.OriginalDate
+	future := purchase("november", 30, payee, "53000", 100)
+	future.DocumentRef, future.DocDate = "november-source", incomplete.DocDate
+	future.OriginalDate = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	bill := bookingBillFixture()
+	bill.Date, bill.GroupID = "2026-10-31", "october-source"
+	opts := mechanicsOptions(day(10))
+	withoutExample := Build(m, []Journal{incomplete, future}, images, 0, opts).AdviseBooking(bill, nil)
+	if withoutExample.Source != BookingNoHistory || withoutExample.HistoryStatus != "incomplete_example" || len(withoutExample.Refs) != 0 {
+		t.Fatalf("incomplete or future entries became eligible: %+v", withoutExample)
+	}
+	got := Build(m, []Journal{complete, incomplete, future}, images, 0, opts).AdviseBooking(bill, nil)
+	if got.Source != BookingHistory || len(got.Refs) != 1 || got.Refs[0].ID != complete.GuidFixed ||
+		got.Refs[0].Date != "2026-12-09" || got.Refs[0].DocumentDate != "2026-09-30" {
+		t.Fatalf("original bill date did not establish the September reference: %+v", got)
+	}
+}
+
 func TestBookingAdviceAppliesDatedStoreRuleFirst(t *testing.T) {
 	b := build(t)
 	bill := bookingBillFixture()

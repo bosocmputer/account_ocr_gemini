@@ -104,6 +104,17 @@ func (s *Service) InvalidateShop(shopID string) {
 	s.cache[shopID] = shopCache{generation: s.cache[shopID].generation + 1}
 }
 
+// RecheckLedger bypasses the short revision cache without discarding the
+// current graph. Brain rebuilds only if the posted ledger actually changed.
+func (s *Service) RecheckLedger(shopID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, ok := s.cache[shopID]; ok {
+		entry.checkedAt = time.Time{}
+		s.cache[shopID] = entry
+	}
+}
+
 func (s *Service) refreshShop(ctx context.Context, shopID string, generation uint64) (*Brain, error) {
 	entry := s.cacheEntry(shopID)
 	now := s.clock()

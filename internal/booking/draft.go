@@ -78,6 +78,7 @@ type Draft struct {
 type DraftService struct {
 	Store                *Store
 	Advise               func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error)
+	CheckLedger          func(shopID string)
 	LoadAccounts         func(context.Context, string) ([]shopbrain.Account, error)
 	LoadSelectedAccounts func(context.Context, string, []string) ([]shopbrain.Account, error)
 	Fallback             func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error)

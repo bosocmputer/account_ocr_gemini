@@ -16,7 +16,7 @@ import (
 )
 
 var journalProj = proj(
-	"guidfixed", "docno", "docdate", "documentref", "batchid", "docformat", "bookcode", "branchcode", "accountdescription", "debtaccounttype",
+	"guidfixed", "docno", "docdate", "exdocrefdate", "documentref", "batchid", "docformat", "bookcode", "branchcode", "accountdescription", "debtaccounttype",
 	"creditor.code", "creditor.taxid", "creditor.branchnumber", "creditor.names.code", "creditor.names.name", "creditor.names.isdelete",
 	"debtor.code", "debtor.taxid", "debtor.branchnumber", "debtor.names.code", "debtor.names.name", "debtor.names.isdelete",
 	"journaldetail.accountcode", "journaldetail.accountname", "journaldetail.debitamount", "journaldetail.creditamount",
@@ -129,14 +129,15 @@ func LoadLedgerRevision(ctx context.Context, shopID string, read JournalApproval
 
 func readJournalRevision(ctx context.Context, ledger *mongo.Collection, shopID string, read JournalApprovals) (string, error) {
 	var rows []struct {
-		ID        string    `bson:"guidfixed"`
-		DocNo     string    `bson:"docno"`
-		GroupID   string    `bson:"documentref"`
-		DocDate   time.Time `bson:"docdate"`
-		CreatedAt time.Time `bson:"createdat"`
-		UpdatedAt time.Time `bson:"updatedat"`
+		ID           string    `bson:"guidfixed"`
+		DocNo        string    `bson:"docno"`
+		GroupID      string    `bson:"documentref"`
+		DocDate      time.Time `bson:"docdate"`
+		OriginalDate time.Time `bson:"exdocrefdate"`
+		CreatedAt    time.Time `bson:"createdat"`
+		UpdatedAt    time.Time `bson:"updatedat"`
 	}
-	skipped, err := findAllIn(ctx, ledger, shopFilter(shopID), proj("guidfixed", "docno", "documentref", "docdate", "createdat", "updatedat"), &rows)
+	skipped, err := findAllIn(ctx, ledger, shopFilter(shopID), proj("guidfixed", "docno", "documentref", "docdate", "exdocrefdate", "createdat", "updatedat"), &rows)
 	if err != nil {
 		return "", err
 	}
@@ -145,19 +146,19 @@ func readJournalRevision(ctx context.Context, ledger *mongo.Collection, shopID s
 		return "", err
 	}
 	type version struct {
-		ID, Number, Group string
-		At, Date          int64
+		ID, Number, Group      string
+		At, Date, OriginalDate int64
 	}
 	versions := make([]version, 0, len(rows))
 	for _, row := range rows {
 		at := journalVersionAt(row.UpdatedAt, row.CreatedAt, row.DocDate)
 		if approvals.canLearn(row.DocNo, row.ID, at) {
-			versions = append(versions, version{ID: row.ID, Number: row.DocNo, Group: row.GroupID, At: at.UnixMilli(), Date: row.DocDate.UnixMilli()})
+			versions = append(versions, version{ID: row.ID, Number: row.DocNo, Group: row.GroupID, At: at.UnixMilli(), Date: row.DocDate.UnixMilli(), OriginalDate: row.OriginalDate.UnixMilli()})
 		}
 	}
 	slices.SortFunc(versions, func(a, b version) int {
 		return cmp.Or(strings.Compare(a.ID, b.ID), cmp.Compare(a.At, b.At), strings.Compare(a.Number, b.Number),
-			strings.Compare(a.Group, b.Group), cmp.Compare(a.Date, b.Date))
+			strings.Compare(a.Group, b.Group), cmp.Compare(a.Date, b.Date), cmp.Compare(a.OriginalDate, b.OriginalDate))
 	})
 	hash := sha256.New()
 	if err := json.NewEncoder(hash).Encode(struct {

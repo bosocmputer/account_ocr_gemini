@@ -198,6 +198,10 @@ func (s *Store) Advance(ctx context.Context, lease Lease, resultID string, now t
 		}, bson.M{"lease_until": ""})
 	case StageDraft:
 		if recalc := lease.Job.Recalculation; recalc != nil {
+			if recalc.HistoryOnly && resultID == recalc.PreviousID {
+				return s.transition(ctx, lease, now, StatusCompleted, "booking_history_unchanged", resultID,
+					bson.M{"status": StatusCompleted}, bson.M{"lease_until": "", "recalculation": ""})
+			}
 			if resultID != recalc.DraftID {
 				return ErrInput
 			}

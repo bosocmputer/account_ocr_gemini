@@ -333,7 +333,9 @@ func (h Handlers) documentAction(c *gin.Context) {
 	case h.Ledger != nil && (req.Action == "request_reconciliation" || req.Action == "check_posted_snapshot") && req.Journal == nil && identifier.MatchString(req.SaveAttemptID) && req.ConfirmedDate == "":
 		h.reconcileSave(c, req.ShopID, req.SaveAttemptID, "", req.Action == "request_reconciliation")
 	case req.Action == "recalculate_draft" && req.Journal == nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "":
-		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion, req.ConfirmedDate)
+		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion, req.ConfirmedDate, false)
+	case req.Action == "refresh_history" && req.Journal == nil && req.ExpectedVersion > 0 && req.SaveAttemptID == "" && req.ConfirmedDate == "":
+		h.recalculateDraft(c, req.ShopID, req.ExpectedVersion, "", true)
 	default:
 		writeError(c, ErrInput)
 	}

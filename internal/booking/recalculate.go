@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
@@ -21,13 +22,14 @@ type DraftRecalculation struct {
 	ExpectedVersion int64  `bson:"expected_version" json:"-"`
 	Actor           string `bson:"actor" json:"-"`
 	ConfirmedDate   string `bson:"confirmed_date,omitempty" json:"-"`
+	HistoryOnly     bool   `bson:"history_only,omitempty" json:"history_only,omitempty"`
 }
 
-func (r *DraftRecalculation) matches(documentID string, version int64, confirmedDate string) bool {
-	return r != nil && r.DocumentID == documentID && r.ExpectedVersion == version && r.ConfirmedDate == confirmedDate
+func (r *DraftRecalculation) matches(documentID string, version int64, confirmedDate string, historyOnly bool) bool {
+	return r != nil && r.DocumentID == documentID && r.ExpectedVersion == version && r.ConfirmedDate == confirmedDate && r.HistoryOnly == historyOnly
 }
 
-func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64, confirmedDate string) {
+func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64, confirmedDate string, historyOnly bool) {
 	if confirmedDate != "" {
 		date, err := time.Parse(time.DateOnly, confirmedDate)
 		if err != nil || date.Year() < 1900 || date.Year() > 2199 {
@@ -42,7 +44,7 @@ func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64,
 		writeError(c, err)
 		return
 	}
-	if job.Recalculation.matches(documentID, version, confirmedDate) {
+	if job.Recalculation.matches(documentID, version, confirmedDate, historyOnly) {
 		h.writeJob(c, http.StatusAccepted, job)
 		return
 	}
@@ -55,7 +57,8 @@ func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64,
 		writeError(c, ErrSaveLocked)
 		return
 	}
-	if !canRecalculate(job, draft) || draft.Version != version {
+	if !canRecalculate(job, draft) || draft.Version != version ||
+		historyOnly && (job.Grouping != nil && len(job.Grouping.Documents) != 1 || draft.State != DraftReady || draft.Advice.Source != DraftAI || draft.Review != nil) {
 		writeError(c, ErrVersionConflict)
 		return
 	}
@@ -68,7 +71,7 @@ func (h Handlers) recalculateDraft(c *gin.Context, shopID string, version int64,
 		writeError(c, err)
 		return
 	}
-	queued, err := h.Store.queueRecalculation(ctx, job, draft, actor, confirmedDate, time.Now())
+	queued, err := h.Store.queueRecalculation(ctx, job, draft, actor, confirmedDate, historyOnly, time.Now())
 	if err != nil {
 		writeError(c, err)
 		return
@@ -80,11 +83,11 @@ func canRecalculate(job Job, draft Draft) bool {
 	return job.Status == StatusCompleted && draft.DocumentID != "" && draft.State != DraftGrouping && draft.Reason != originalJournalRequired && draft.Save == nil
 }
 
-func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, actor, confirmedDate string, now time.Time) (Job, error) {
+func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, actor, confirmedDate string, historyOnly bool, now time.Time) (Job, error) {
 	now = now.UTC()
 	recalc := DraftRecalculation{
 		DocumentID: draft.DocumentID, RootID: job.rootDraftID(draft.DocumentID), PreviousID: draft.ID,
-		DraftID: uuid.NewString(), ExpectedVersion: draft.Version, Actor: actor, ConfirmedDate: confirmedDate,
+		DraftID: uuid.NewString(), ExpectedVersion: draft.Version, Actor: actor, ConfirmedDate: confirmedDate, HistoryOnly: historyOnly,
 	}
 	event := Event{
 		Sequence: job.Revision + 1, Stage: StageDraft, Status: StatusQueued, Attempt: job.Attempt,
@@ -92,6 +95,8 @@ func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, ac
 	}
 	if confirmedDate != "" {
 		event.Reason = "document_date_confirmed"
+	} else if historyOnly {
+		event.Reason = "booking_history_check_requested"
 	}
 	filter := jobScope(job.Source.ShopID, job.ID)
 	filter["revision"] = job.Revision
@@ -104,7 +109,7 @@ func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, ac
 	}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&updated)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		current, err := s.Get(ctx, job.Source.ShopID, job.ID)
-		if err == nil && !current.Recalculation.matches(recalc.DocumentID, recalc.ExpectedVersion, recalc.ConfirmedDate) {
+		if err == nil && !current.Recalculation.matches(recalc.DocumentID, recalc.ExpectedVersion, recalc.ConfirmedDate, recalc.HistoryOnly) {
 			err = ErrVersionConflict
 		}
 		return current, err
@@ -128,7 +133,7 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 	}
 	// Re-read only old, ungrouped vouchers whose previous proposal could not
 	// be used. This preserves old versions and avoids a new OCR call on normal revisions.
-	if s.RefreshEvidence != nil && evidence.Schema != evidenceSchemaVersion &&
+	if !recalc.HistoryOnly && s.RefreshEvidence != nil && evidence.Schema != evidenceSchemaVersion &&
 		job.Grouping == nil && len(evidence.Pages) == 1 &&
 		isPaymentVoucher(previous.DocumentType) && previous.Reason == "no_valid_proposal" {
 		evidenceID, err := s.RefreshEvidence(ctx, job.Source)
@@ -167,5 +172,39 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 	} else {
 		draft.DateConfirmation = previous.DateConfirmation
 	}
+	if recalc.HistoryOnly {
+		return s.refreshDraftHistory(ctx, evidence, previous, draft)
+	}
 	return draft.ID, s.computeDraft(ctx, evidence, draft, recalc.DocumentID, job.Grouping != nil)
+}
+
+func (s DraftService) refreshDraftHistory(ctx context.Context, evidence Evidence, previous, next Draft) (string, error) {
+	bill, facts, err := s.Store.readBill(ctx, evidence)
+	if err != nil {
+		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+	}
+	next.DocumentID = previous.DocumentID
+	s.Fallback = nil
+	if s.CheckLedger != nil {
+		s.CheckLedger(evidence.Source.ShopID)
+	}
+	if err := s.draftFromBill(ctx, &next, bill, facts); err != nil {
+		return "", err
+	}
+	if next.State != DraftReady || (next.Advice.Source != shopbrain.BookingHistory && next.Advice.Source != shopbrain.BookingRule) {
+		if next.Advice.HistoryStatus == "" || previous.Advice.HistoryStatus == next.Advice.HistoryStatus {
+			return previous.ID, nil
+		}
+		// A new explanation may be published, but it must keep the previous
+		// amounts, accounts and Gemini attribution when no usable history was found.
+		status := next.Advice.HistoryStatus
+		id, version := next.ID, next.Version
+		next = previous
+		next.ID, next.PreviousID, next.Version = id, previous.ID, version
+		next.Advice.HistoryStatus = status
+	}
+	if err := insertMissing(ctx, s.Store.draftsCollection(), next.ID, next); err != nil {
+		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
+	}
+	return next.ID, nil
 }

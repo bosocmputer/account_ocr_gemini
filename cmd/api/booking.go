@@ -85,6 +85,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 	drafts := &booking.DraftService{
 		Store: store, LoadAccounts: shopbrain.LoadBookingAccounts, LoadSelectedAccounts: shopbrain.LoadSelectedBookingAccounts, Fallback: ocr.ProposeBooking,
 		RefreshEvidence: reader.Read,
+		CheckLedger:     brain.RecheckLedger,
 		Advise: func(ctx context.Context, shopID string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 			b, err := brain.Brain(ctx, shopID, false)
 			if err != nil {

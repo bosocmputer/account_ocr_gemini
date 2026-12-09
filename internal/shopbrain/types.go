@@ -97,6 +97,7 @@ type Journal struct {
 	GuidFixed          string      `bson:"guidfixed"`
 	DocNo              string      `bson:"docno"`
 	DocDate            time.Time   `bson:"docdate"`
+	OriginalDate       time.Time   `bson:"exdocrefdate"`
 	DocumentRef        string      `bson:"documentref"`
 	BatchID            string      `bson:"batchid"`
 	DocFormat          string      `bson:"docformat"`
@@ -460,9 +461,10 @@ type Brain struct {
 	Diff        *Diff             `json:"diff,omitempty"`
 
 	// Kept in memory (not serialized) for the quiz and "ask the brain".
-	entries []entry             // oldest first, same order as guesses
-	guesses []Guess             // what the ladder guessed for each entry from the entries before it
-	shapes  map[string]Shape    // full key → shape
-	byKey   map[string]*Pattern // pattern key → pattern
-	chart   map[string]Account
+	entries           []entry             // oldest first, same order as guesses
+	incompleteBooking []entry             // matches may explain a missing booking reference, never price a draft
+	guesses           []Guess             // what the ladder guessed for each entry from the entries before it
+	shapes            map[string]Shape    // full key → shape
+	byKey             map[string]*Pattern // pattern key → pattern
+	chart             map[string]Account
 }

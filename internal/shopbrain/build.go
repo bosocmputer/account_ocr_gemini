@@ -171,6 +171,9 @@ func addStatementDirection(entries []entry) {
 func prepare(journals []Journal, groups map[string]ImageGroup) []entry {
 	out := make([]entry, 0, len(journals))
 	for _, j := range journals {
+		if !completeBookingExample(j) {
+			continue
+		}
 		src, g := classifySource(j, groups)
 		s, lines, total := shapeOf(j)
 		if s.Accounts == "" {
@@ -237,6 +240,13 @@ func Build(master MasterData, journals []Journal, groups map[string]ImageGroup, 
 	}
 	b.Backtest, b.guesses, b.shapes = replay(entries, opts)
 	b.entries = entries
+	for _, journal := range journals {
+		if completeBookingExample(journal) {
+			continue
+		}
+		src, _ := classifySource(journal, groups)
+		b.incompleteBooking = append(b.incompleteBooking, entry{j: journal, src: src, party: counterparty(journal)})
+	}
 	b.byKey = make(map[string]*Pattern, len(list))
 	for _, p := range list {
 		b.byKey[p.Key] = p

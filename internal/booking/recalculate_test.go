@@ -12,6 +12,75 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestRefreshHistoryKeepsOriginalAmountsUntilUsableReferenceAppears(t *testing.T) {
+	store, ctx := testStore(t)
+	job, evidenceID := bookingEvidenceFixture(t, store, ctx, "OCT-01")
+	lease, err := store.Claim(ctx, job.Source.ShopID, time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Advance(ctx, lease, evidenceID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	lines := []shopbrain.BookingLine{{Code: "cash", Side: "C", AmountSatang: 10700}, {Code: "expense", Side: "D", AmountSatang: 10700}}
+	var hasReference bool
+	var fallbackCalls int
+	drafter := DraftService{Store: store, Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		if hasReference {
+			return shopbrain.BookingAdvice{Source: shopbrain.BookingHistory, Lines: lines, Refs: []shopbrain.BookingReference{{ID: "september"}}}, nil
+		}
+		return shopbrain.BookingAdvice{Source: shopbrain.BookingNoHistory, HistoryStatus: "incomplete_example", Candidates: []shopbrain.CodeName{
+			{Code: "cash", Name: "เงินสดในมือ", Category: 1}, {Code: "expense", Name: "ค่าเช่ายานพาหนะ", Category: 5},
+		}}, nil
+	}, Fallback: func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
+		fallbackCalls++
+		return append([]shopbrain.BookingLine(nil), lines...), nil
+	}}
+	worker := NewWorker(store, testProcessor{draft: drafter.Draft})
+	run := func() Job {
+		t.Helper()
+		if ran, err := worker.RunOne(ctx, job.Source.ShopID); !ran || err != nil {
+			t.Fatalf("run worker: %t %v", ran, err)
+		}
+		current, err := store.Get(ctx, job.Source.ShopID, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	read := func(current Job) Draft {
+		t.Helper()
+		draft, err := store.documentDraft(ctx, current, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return draft
+	}
+	current := run()
+	first := read(current)
+	if first.Advice.Source != DraftAI || fallbackCalls != 1 {
+		t.Fatalf("expected one original fallback draft: %+v (%d Gemini calls)", first, fallbackCalls)
+	}
+	queue := func(j Job, d Draft) {
+		t.Helper()
+		if _, err := store.queueRecalculation(ctx, j, d, "accountant", "", true, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue(current, first)
+	current = run()
+	if got := read(current); got.ID != first.ID || got.Version != first.Version || fallbackCalls != 1 {
+		t.Fatalf("history check should have kept the original draft without Gemini: %+v", got)
+	}
+	hasReference = true
+	queue(current, first)
+	got := read(run())
+	if got.Advice.Source != shopbrain.BookingHistory || len(got.Advice.Refs) != 1 || got.Advice.Refs[0].ID != "september" ||
+		got.Version != first.Version+1 || got.PreviousID != first.ID || got.EvidenceID != first.EvidenceID || fallbackCalls != 1 {
+		t.Fatalf("history refresh did not use the saved evidence and new reference: %+v", got)
+	}
+}
+
 func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing.T) {
 	store, ctx := testStore(t)
 	job, evidenceID := bookingEvidenceFixture(t, store, ctx, "A-01", "B-02")

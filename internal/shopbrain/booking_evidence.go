@@ -32,11 +32,12 @@ type BookingLine struct {
 }
 
 type BookingReference struct {
-	ID        string    `bson:"journal_id" json:"journal_id"`
-	Number    string    `bson:"number" json:"number"`
-	Date      string    `bson:"date" json:"date"`
-	Source    Source    `bson:"source" json:"source"`
-	VersionAt time.Time `bson:"version_at" json:"version_at"`
+	ID           string    `bson:"journal_id" json:"journal_id"`
+	Number       string    `bson:"number" json:"number"`
+	Date         string    `bson:"date" json:"date"`
+	DocumentDate string    `bson:"document_date,omitempty" json:"document_date,omitempty"`
+	Source       Source    `bson:"source" json:"source"`
+	VersionAt    time.Time `bson:"version_at" json:"version_at"`
 }
 
 type BookingRuleRef struct {
@@ -52,22 +53,23 @@ type BookingOption struct {
 }
 
 type BookingAdvice struct {
-	Source       string             `bson:"source" json:"source"`
-	Direction    string             `bson:"direction,omitempty" json:"direction,omitempty"`
-	Date         string             `bson:"date,omitempty" json:"date,omitempty"`
-	PartyCode    string             `bson:"party_code,omitempty" json:"party_code,omitempty"`
-	DocFormat    string             `bson:"docformat,omitempty" json:"docformat,omitempty"`
-	BookCode     string             `bson:"bookcode,omitempty" json:"bookcode,omitempty"`
-	Question     string             `bson:"question,omitempty" json:"question,omitempty"`
-	Warnings     []string           `bson:"warnings,omitempty" json:"warnings,omitempty"`
-	Lines        []BookingLine      `bson:"lines,omitempty" json:"lines,omitempty"`
-	Refs         []BookingReference `bson:"refs,omitempty" json:"refs,omitempty"`
-	Rules        []BookingRuleRef   `bson:"rules,omitempty" json:"rules,omitempty"`
-	Options      []BookingOption    `bson:"options,omitempty" json:"options,omitempty"`
-	VAT          *VatInfo           `bson:"vat,omitempty" json:"vat,omitempty"`
-	WHT          *WhtInfo           `bson:"wht,omitempty" json:"wht,omitempty"`
-	EstimatedVAT *int64             `bson:"estimated_vat_satang,omitempty" json:"estimated_vat_satang,omitempty"`
-	Candidates   []CodeName         `bson:"-" json:"-"`
+	Source        string             `bson:"source" json:"source"`
+	HistoryStatus string             `bson:"history_status,omitempty" json:"history_status,omitempty"`
+	Direction     string             `bson:"direction,omitempty" json:"direction,omitempty"`
+	Date          string             `bson:"date,omitempty" json:"date,omitempty"`
+	PartyCode     string             `bson:"party_code,omitempty" json:"party_code,omitempty"`
+	DocFormat     string             `bson:"docformat,omitempty" json:"docformat,omitempty"`
+	BookCode      string             `bson:"bookcode,omitempty" json:"bookcode,omitempty"`
+	Question      string             `bson:"question,omitempty" json:"question,omitempty"`
+	Warnings      []string           `bson:"warnings,omitempty" json:"warnings,omitempty"`
+	Lines         []BookingLine      `bson:"lines,omitempty" json:"lines,omitempty"`
+	Refs          []BookingReference `bson:"refs,omitempty" json:"refs,omitempty"`
+	Rules         []BookingRuleRef   `bson:"rules,omitempty" json:"rules,omitempty"`
+	Options       []BookingOption    `bson:"options,omitempty" json:"options,omitempty"`
+	VAT           *VatInfo           `bson:"vat,omitempty" json:"vat,omitempty"`
+	WHT           *WhtInfo           `bson:"wht,omitempty" json:"wht,omitempty"`
+	EstimatedVAT  *int64             `bson:"estimated_vat_satang,omitempty" json:"estimated_vat_satang,omitempty"`
+	Candidates    []CodeName         `bson:"-" json:"-"`
 }
 
 // AdviseBooking finds rules and comparable journal references without
@@ -110,6 +112,9 @@ func (b *Brain) AdviseBooking(bill BookingBill, items []KnowledgeItem) BookingAd
 			history = b.abbreviatedTaxHistory(bill, answer.Date)
 		}
 		b.applyBookingHistory(&answer, bill, history)
+		if answer.Source == BookingNoHistory {
+			answer.HistoryStatus = b.bookingHistoryStatus(bill, basis, kind.Counterparty.Name)
+		}
 		if inclusiveReceipt && answer.Source == BookingNoHistory {
 			answer.Source = BookingMissing
 			answer.Question = "ใบกำกับภาษีอย่างย่อรวม VAT ไว้ในราคา กรุณาตรวจอัตราภาษีและแยกยอดขายกับภาษีขาย"
@@ -159,7 +164,7 @@ func (b *Brain) abbreviatedTaxHistory(bill BookingBill, date string) []bookingHi
 		e := b.entries[i]
 		description := strings.TrimSpace(e.j.AccountDescription)
 		if e.j.GuidFixed == "" || seen[e.j.GuidFixed] || e.j.DocumentRef == "" || e.j.DocumentRef == bill.GroupID || e.src == SourceStatement ||
-			e.j.DocDate.IsZero() || dateText(e.j.DocDate) > date || e.party.Kind != "debtor" ||
+			bookingExampleDate(e.j) == "" || bookingExampleDate(e.j) > date || !completeBookingExample(e.j) || e.party.Kind != "debtor" ||
 			(description != "อย่างย่อ" && !abbreviatedTaxInvoice(description)) {
 			continue
 		}
@@ -238,6 +243,75 @@ func (b *Brain) inclusiveHistoryVAT(entries []entry, bill BookingBill) (*int64, 
 	return &amount, account
 }
 
+func bookingExampleDate(j Journal) string {
+	if j.DocumentRef != "" && !j.OriginalDate.IsZero() && j.OriginalDate.Year() >= 1900 && j.OriginalDate.Year() <= 2199 {
+		return dateText(j.OriginalDate)
+	}
+	if j.DocDate.IsZero() {
+		return ""
+	}
+	return dateText(j.DocDate)
+}
+
+func completeBookingExample(j Journal) bool {
+	var debit, credit int64
+	for _, line := range j.Details {
+		if math.IsNaN(line.Debit) || math.IsNaN(line.Credit) || math.IsInf(line.Debit, 0) || math.IsInf(line.Credit, 0) {
+			return false
+		}
+		d, c := satang(line.Debit), satang(line.Credit)
+		if d == 0 && c == 0 {
+			continue
+		}
+		if strings.TrimSpace(line.AccountCode) == "" || d < 0 || c < 0 || d > 0 && c > 0 {
+			return false
+		}
+		debit, credit = debit+d, credit+c
+	}
+	return debit > 0 && credit > 0 && debit == credit
+}
+
+func bookingHistoryScore(e entry, bill BookingBill, traits knowledgeBill, partyName, payment, description string) int {
+	if e.j.GuidFixed == "" || e.src == SourceStatement || bill.GroupID != "" && e.j.DocumentRef == bill.GroupID {
+		return 0
+	}
+	facts := knowledgeBillForEntry(e)
+	kind := paymentKind(facts.Description)
+	if facts.BillType != "" && facts.BillType != traits.BillType || payment != "" && kind != "" && payment != kind ||
+		traits.DocFormat != "" && facts.DocFormat != traits.DocFormat {
+		return 0
+	}
+	matchParty := traits.TaxID != "" && traits.TaxID == facts.TaxID ||
+		traits.PartyCode != "" && traits.PartyCode == facts.PartyCode && facts.PartyKind == traits.PartyKind ||
+		partyName != "" && facts.PartyKind == traits.PartyKind && normalizeName(e.party.Name) == normalizeName(partyName)
+	matchItems := description != "" && description == bookingDescription(facts.Description)
+	if !matchParty && (!matchItems || facts.BillType == "" && traits.DocFormat == "") {
+		return 0
+	}
+	score := 0
+	if matchParty {
+		score += 4
+	}
+	if matchItems {
+		score += 2
+	}
+	if payment != "" && payment == kind {
+		score++
+	}
+	return score
+}
+
+func (b *Brain) bookingHistoryStatus(bill BookingBill, traits knowledgeBill, partyName string) string {
+	payment, description := paymentKind(bill.Payment), bookingDescription(bill.Description)
+	for _, e := range b.incompleteBooking {
+		if date := bookingExampleDate(e.j); date != "" && date <= traits.Date &&
+			bookingHistoryScore(e, bill, traits, partyName, payment, description) > 0 {
+			return "incomplete_example"
+		}
+	}
+	return "no_matching_example"
+}
+
 func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyName string) []bookingHistory {
 	payment := paymentKind(bill.Payment)
 	description := bookingDescription(bill.Description)
@@ -246,35 +320,11 @@ func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyN
 	seen := map[string]bool{}
 	for i := len(b.entries) - 1; i >= 0; i-- {
 		e := b.entries[i]
-		if e.j.GuidFixed == "" || seen[e.j.GuidFixed] || e.src == SourceStatement ||
-			(bill.GroupID != "" && e.j.DocumentRef == bill.GroupID) ||
-			e.j.DocDate.IsZero() || dateText(e.j.DocDate) > traits.Date {
+		if seen[e.j.GuidFixed] || bookingExampleDate(e.j) == "" || bookingExampleDate(e.j) > traits.Date {
 			continue
 		}
-		facts := knowledgeBillForEntry(e)
-		kind := paymentKind(facts.Description)
-		if (facts.BillType != "" && facts.BillType != traits.BillType) || (payment != "" && kind != "" && payment != kind) ||
-			(traits.DocFormat != "" && facts.DocFormat != traits.DocFormat) {
-			continue
-		}
-		matchParty := traits.TaxID != "" && traits.TaxID == facts.TaxID ||
-			traits.PartyCode != "" && traits.PartyCode == facts.PartyCode && facts.PartyKind == traits.PartyKind ||
-			partyName != "" && facts.PartyKind == traits.PartyKind && normalizeName(e.party.Name) == normalizeName(partyName)
-		matchItems := description != "" && description == bookingDescription(facts.Description)
-		if !matchParty && (!matchItems || (facts.BillType == "" && traits.DocFormat == "")) {
-			continue
-		}
-		score := 0
-		if matchParty {
-			score += 4
-		}
-		if matchItems {
-			score += 2
-		}
-		if payment != "" && payment == kind {
-			score++
-		}
-		if score < best {
+		score := bookingHistoryScore(e, bill, traits, partyName, payment, description)
+		if score == 0 || score < best || !completeBookingExample(e.j) {
 			continue
 		}
 		if score > best {
@@ -336,7 +386,7 @@ func bookingReferences(entries []entry) []BookingReference {
 	for _, e := range entries[:min(5, len(entries))] {
 		version := journalVersionAt(e.j.UpdatedAt, e.j.CreatedAt, e.j.DocDate)
 		refs = append(refs, BookingReference{
-			ID: e.j.GuidFixed, Number: e.j.DocNo, Date: dateText(e.j.DocDate), Source: e.src, VersionAt: version,
+			ID: e.j.GuidFixed, Number: e.j.DocNo, Date: dateText(e.j.DocDate), DocumentDate: bookingExampleDate(e.j), Source: e.src, VersionAt: version,
 		})
 	}
 	return refs
