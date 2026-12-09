@@ -239,6 +239,20 @@ func TestAbbreviatedSaleReceiptUsesConsistentShopVATOnly(t *testing.T) {
 		!hasBookingAccount(advice.Lines, "cash", 70000) || !hasBookingAccount(advice.Lines, "sales", 65421) || !hasBookingAccount(advice.Lines, "vat", 4579) {
 		t.Fatalf("abbreviated receipt ignored the shop's recorded inclusive VAT: %+v", advice)
 	}
+	t.Run("short label follows the same inclusive VAT checks", func(t *testing.T) {
+		input := bill
+		input.DocumentType = "ใบเสร็จรับเงิน/ใบกำกับภาษีย่อ"
+		got := Build(m, []Journal{first, second}, nil, 0, mechanicsOptions(day(10))).AdviseBooking(input, nil)
+		if got.Source != BookingHistory || got.EstimatedVAT == nil || *got.EstimatedVAT != *advice.EstimatedVAT || len(got.Refs) != len(advice.Refs) {
+			t.Error("the short label did not use the same eligible VAT references")
+		}
+		withoutHistory := Build(m, nil, nil, 0, mechanicsOptions(day(10)))
+		got = withoutHistory.AdviseBooking(input, nil)
+		want := withoutHistory.AdviseBooking(bill, nil)
+		if got.Source != BookingMissing || got.Question != want.Question || got.EstimatedVAT != nil || len(got.Lines) != 0 {
+			t.Errorf("the short label did not request the same VAT confirmation: %+v", got)
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		change func(*BookingBill, *Journal)

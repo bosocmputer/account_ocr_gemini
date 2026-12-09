@@ -144,7 +144,8 @@ type bookingHistory struct {
 }
 
 func abbreviatedTaxInvoice(label string) bool {
-	return strings.Contains(normalizeName(label), normalizeName("ใบกำกับภาษีอย่างย่อ"))
+	label = normalizeName(label)
+	return strings.Contains(label, "ใบกำกับภาษีอย่างย่อ") || strings.Contains(label, "ใบกำกับภาษีย่อ")
 }
 
 func (b *Brain) abbreviatedTaxHistory(bill BookingBill, date string) []bookingHistory {
