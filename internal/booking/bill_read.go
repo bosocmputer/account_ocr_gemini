@@ -38,6 +38,9 @@ func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.Book
 		return s.GetPage(ctx, evidence.Source.ShopID, ref.ReadID)
 	})
 	facts.pdfPasswordRequired = passwordRequired
+	if err == nil && isPaymentVoucher(bill.DocumentType) {
+		normalizeVoucherParties(evidence.Schema, &bill, &facts)
+	}
 	return bill, facts, err
 }
 
@@ -156,12 +159,18 @@ func isPaymentVoucher(title string) bool {
 
 var voucherWithholdingRate = regexp.MustCompile(`(?:ภาษี\s*)?หัก\s*ณ\.?\s*ที่\s*จ่าย\s*([0-9]{1,3}(?:\.[0-9]{1,2})?)\s*%`)
 
-func normalizePaymentVoucher(bill *shopbrain.BookingBill, facts *billRead) {
-	// The voucher header names the payer; "จ่ายให้" names the payee.
-	// In OCR evidence these are stored in issuer (seller) and recipient (buyer) order.
+func normalizeVoucherParties(schema string, bill *shopbrain.BookingBill, facts *billRead) {
+	version, err := strconv.Atoi(schema)
+	if err != nil || version < 8 {
+		return // Older readers returned seller/buyer as general invoice roles.
+	}
+	// Schema 8 established issuer (payer) and recipient (payee) field order.
 	bill.SellerName, bill.BuyerName = bill.BuyerName, bill.SellerName
 	bill.SellerTaxID, bill.BuyerTaxID = bill.BuyerTaxID, bill.SellerTaxID
 	facts.sellerNameConflict, facts.buyerNameConflict = facts.buyerNameConflict, facts.sellerNameConflict
+}
+
+func normalizePaymentVoucher(bill *shopbrain.BookingBill, facts *billRead) {
 	if facts.mixed || facts.unreadable || facts.amountConflict || facts.vatUnclear || facts.withholdingUnclear ||
 		observedSatang(bill.VATSatang) != 0 || observedSatang(facts.retention) != 0 || bill.SubtotalSatang == nil {
 		return

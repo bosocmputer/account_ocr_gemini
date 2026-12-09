@@ -30,6 +30,7 @@ func TestPaymentVoucherSeparatesPayerPayeeAndGrossFromNet(t *testing.T) {
 				}
 			}
 			bill, facts, err := readBillFromPages("group", 1, func(int) (ExtractedPage, error) { return page, nil })
+			normalizeVoucherParties("8", &bill, &facts)
 			if err != nil || bill.BuyerName != "บริษัทผู้จ่าย" || bill.BuyerTaxID != "0123456789123" || bill.SellerName != "ผู้รับเงิน" {
 				t.Fatalf("incorrect voucher roles: %+v, %v", bill, err)
 			}
@@ -43,6 +44,15 @@ func TestPaymentVoucherSeparatesPayerPayeeAndGrossFromNet(t *testing.T) {
 				t.Fatal("the mismatched total must require review")
 			}
 		})
+	}
+}
+
+func TestLegacyVoucherPreservesExistingSellerAndBuyerRoles(t *testing.T) {
+	bill := shopbrain.BookingBill{DocumentType: "ใบสำคัญจ่าย", SellerName: "ผู้รับเงิน", BuyerName: "กิจการผู้จ่าย"}
+	facts := billRead{sellerNameConflict: true}
+	normalizeVoucherParties("7", &bill, &facts)
+	if bill.BuyerName != "กิจการผู้จ่าย" || bill.SellerName != "ผู้รับเงิน" || !facts.sellerNameConflict || facts.buyerNameConflict {
+		t.Fatalf("refresh inverted the parties of an older draft: %+v", bill)
 	}
 }
 
