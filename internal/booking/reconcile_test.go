@@ -201,7 +201,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 			Store:          NewStore(s.jobs.Database()),
 			DisablePosting: disablePosting,
 			Authorize: func(_ context.Context, token, shop string) error {
-				if token != shop {
+				if shop != "shop-a" || (token != "shop-a" && token != "accountant-a" && token != "accountant-b") {
 					return ErrForbidden
 				}
 				return nil
@@ -209,7 +209,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 			Resolve: func(context.Context, string, []string) (map[string]Source, error) {
 				return map[string]Source{job.Source.GroupID: job.Source}, nil
 			},
-			ReviewActor: func(context.Context, string) (string, error) { return "accountant", nil },
+			ReviewActor: func(_ context.Context, token string) (string, error) { return token, nil },
 			ReviewAccounts: func(context.Context, string) ([]shopbrain.Account, error) {
 				t.Error("locked draft consulted the chart of accounts")
 				return nil, nil
@@ -251,20 +251,32 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		t.Fatalf("unreviewed tax amounts can create a save reservation: %d %s", withoutAck.Code, withoutAck.Body)
 	}
 	request := makeRequest(1, journal, true)
-	replies := make(chan int, 2)
-	for range 2 {
-		go func() { replies <- requestBooking(router, "POST", path+"/actions", "shop-a", request).Code }()
+	type reservationReply struct {
+		actor   string
+		status  int
+		attempt SaveAttempt
+		err     error
 	}
-	first, second := <-replies, <-replies
-	if first == http.StatusOK {
-		first, second = second, first
+	replies := make(chan reservationReply, 2)
+	for _, actor := range []string{"accountant-a", "accountant-b"} {
+		go func() {
+			response := requestBooking(router, "POST", path+"/actions", actor, request)
+			reply := reservationReply{actor: actor, status: response.Code}
+			reply.err = json.Unmarshal(response.Body.Bytes(), &reply.attempt)
+			replies <- reply
+		}()
 	}
-	if first != http.StatusCreated || second != http.StatusOK {
-		t.Fatalf("two offices could dispatch or result was not recoverable: %d/%d", first, second)
+	winner, returning := <-replies, <-replies
+	if winner.status == http.StatusOK {
+		winner, returning = returning, winner
 	}
-	again := requestBooking(router, "POST", path+"/actions", "shop-a", request)
+	if winner.err != nil || returning.err != nil || winner.status != http.StatusCreated || returning.status != http.StatusOK ||
+		winner.attempt.ID == "" || returning.attempt.ID != winner.attempt.ID || winner.attempt.Actor != winner.actor || returning.attempt.Actor != winner.actor {
+		t.Fatalf("two accountants should share only the winning reservation: %+v / %+v", winner, returning)
+	}
+	again := requestBooking(router, "POST", path+"/actions", returning.actor, request)
 	var attempt SaveAttempt
-	if err := json.Unmarshal(again.Body.Bytes(), &attempt); again.Code != http.StatusOK || err != nil || attempt.ID == "" || attempt.State != SaveAwaiting {
+	if err := json.Unmarshal(again.Body.Bytes(), &attempt); again.Code != http.StatusOK || err != nil || attempt.ID != winner.attempt.ID || attempt.State != SaveAwaiting {
 		t.Fatalf("durable attempt: %d %s %v", again.Code, again.Body, err)
 	}
 	if attempt.AutoCheckUntil == nil || !attempt.AutoCheckUntil.Equal(attempt.StartedAt.Add(saveReconcileWindow)) {
@@ -275,7 +287,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		t.Fatalf("the source queue did not expose the same save window: %+v %v", status, err)
 	}
 	if checks := attempt.TaxReview; len(checks) != 1 || checks[0].Tax != "withholding" || checks[0].State != "different" ||
-		checks[0].Observed == nil || *checks[0].Observed != 0 || checks[0].Entered != 300 || attempt.Actor != "accountant" {
+		checks[0].Observed == nil || *checks[0].Observed != 0 || checks[0].Entered != 300 || attempt.Actor != winner.actor {
 		t.Fatalf("the verified reservation is missing the review evidence: %+v", attempt)
 	}
 	if retry := requestBooking(newRouter(false), "POST", path+"/actions", "shop-a", makeRequest(1, journal, false)); retry.Code != http.StatusOK {
@@ -363,7 +375,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"exdocrefdate": at.Add(time.Hour)}}); err != nil {
 		t.Fatal(err)
 	}
-	final := requestBooking(router, "POST", path+"/actions", "shop-a", passive)
+	final := requestBooking(router, "POST", path+"/actions", returning.actor, passive)
 	var confirmed SaveAttempt
 	if err := json.Unmarshal(final.Body.Bytes(), &confirmed); final.Code != http.StatusOK || err != nil ||
 		confirmed.State != SaveConfirmed || confirmed.JournalID != journal.ID || confirmed.ID != attempt.ID {
