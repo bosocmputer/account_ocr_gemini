@@ -88,6 +88,84 @@ func TestRefreshHistoryKeepsOriginalAmountsUntilUsableReferenceAppears(t *testin
 	}
 }
 
+func TestRecalculateReadsMissingPrintedWithholdingRateFromLegacyEvidence(t *testing.T) {
+	store, ctx := testStore(t)
+	job := submitFixture(t, ctx, store, "shop-a", time.Now())
+	persistEvidence := func(schema string, withRate bool) string {
+		t.Helper()
+		page := fixtureExtractedPage()
+		page.Fields["withholding_base"] = Observed{State: ObservationFound, Text: "100.00"}
+		page.Fields["withholding"] = Observed{State: ObservationFound, Text: "3.00"}
+		if withRate {
+			page.Fields["withholding_rate"] = Observed{State: ObservationFound, Text: "3%"}
+		}
+		id := evidenceKey(job.ID, schema)
+		ref := PageRef{FileID: "sample", FileNumber: 1, PageNumber: 1, ReadID: evidenceKey(id, "page")}
+		if err := store.putPage(ctx, job.Source.ShopID, ref.ReadID, page); err != nil {
+			t.Fatal(err)
+		}
+		evidence := Evidence{ID: id, Source: job.Source, Schema: schema, Pages: []PageRef{ref}}
+		if err := insertMissing(ctx, store.evidenceCollection(), id, evidence); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	oldID := persistEvidence("5", false)
+	lease, err := store.Claim(ctx, job.Source.ShopID, time.Now(), stageLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Advance(ctx, lease, oldID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	refreshes := 0
+	drafter := DraftService{Store: store, Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		return shopbrain.BookingAdvice{Source: shopbrain.BookingRule, Direction: "purchase", Lines: []shopbrain.BookingLine{
+			{Code: "500", Side: "D", AmountSatang: bill.TotalSatang}, {Code: "200", Side: "C", AmountSatang: bill.TotalSatang},
+		}}, nil
+	}, RefreshEvidence: func(_ context.Context, source Source) (string, error) {
+		if source != job.Source {
+			t.Fatalf("refresh used a different source: %+v", source)
+		}
+		refreshes++
+		return persistEvidence(evidenceSchemaVersion, true), nil
+	}}
+	worker := NewWorker(store, testProcessor{draft: drafter.Draft})
+	run := func() (Job, Draft) {
+		t.Helper()
+		if ran, err := worker.RunOne(ctx, job.Source.ShopID); !ran || err != nil {
+			t.Fatalf("run worker: %t %v", ran, err)
+		}
+		current, err := store.Get(ctx, job.Source.ShopID, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft, err := store.documentDraft(ctx, current, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current, draft
+	}
+	current, draft := run()
+	if draft.WHT.State != DraftInformation || draft.WHT.AmountSatang == nil || draft.WHT.BaseSatang == nil || draft.WHT.Rate != nil {
+		t.Fatalf("invalid legacy withholding fixture: %+v", draft.WHT)
+	}
+	if _, err := store.queueRecalculation(ctx, current, draft, "accountant", "", true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	current, draft = run()
+	if refreshes != 0 || draft.EvidenceID != oldID || draft.WHT.Rate != nil {
+		t.Fatalf("history-only refresh read the PDF or invented a rate: calls=%d withholding=%+v", refreshes, draft.WHT)
+	}
+	if _, err := store.queueRecalculation(ctx, current, draft, "accountant", "", false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, newDraft := run()
+	if refreshes != 1 || newDraft.PreviousID != draft.ID || newDraft.EvidenceID == oldID || newDraft.WHT.State != DraftReady || newDraft.WHT.Rate == nil || *newDraft.WHT.Rate != 3 {
+		t.Fatalf("explicit recalculation did not recover the printed rate: calls=%d evidence=%s withholding=%+v", refreshes, newDraft.EvidenceID, newDraft.WHT)
+	}
+}
+
 func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing.T) {
 	store, ctx := testStore(t)
 	job, evidenceID := bookingEvidenceFixture(t, store, ctx, "A-01", "B-02")

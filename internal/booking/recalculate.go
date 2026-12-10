@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
@@ -131,11 +132,12 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 	if err != nil {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
-	// Re-read only old, ungrouped vouchers whose previous proposal could not
-	// be used. This preserves old versions and avoids a new OCR call on normal revisions.
+	// Upgrade older single-page evidence only when the reviewer requests a
+	// recalculation and the existing result cannot supply a required field.
+	refreshVoucher := isPaymentVoucher(previous.DocumentType) && previous.Reason == "no_valid_proposal"
+	refreshWithholding := recalc.ConfirmedDate == "" && legacyWithholdingRateMissing(evidence.Schema, previous.WHT)
 	if !recalc.HistoryOnly && s.RefreshEvidence != nil && evidence.Schema != evidenceSchemaVersion &&
-		job.Grouping == nil && len(evidence.Pages) == 1 &&
-		isPaymentVoucher(previous.DocumentType) && previous.Reason == "no_valid_proposal" {
+		job.Grouping == nil && len(evidence.Pages) == 1 && (refreshVoucher || refreshWithholding) {
 		evidenceID, err := s.RefreshEvidence(ctx, job.Source)
 		if err != nil {
 			return "", err
@@ -176,6 +178,15 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 		return s.refreshDraftHistory(ctx, evidence, previous, draft)
 	}
 	return draft.ID, s.computeDraft(ctx, evidence, draft, recalc.DocumentID, job.Grouping != nil)
+}
+
+func legacyWithholdingRateMissing(schema string, withholding TaxReview) bool {
+	// Evidence schema 6 was the first to capture the printed withholding rate.
+	version, err := strconv.Atoi(schema)
+	return err == nil && version >= 1 && version < 6 &&
+		withholding.State == DraftInformation && withholding.AmountObservation == ObservationFound &&
+		withholding.Rate == nil && !withholding.MultipleRates &&
+		observedSatang(withholding.AmountSatang) > 0 && observedSatang(withholding.BaseSatang) > 0
 }
 
 func (s DraftService) refreshDraftHistory(ctx context.Context, evidence Evidence, previous, next Draft) (string, error) {
