@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -195,6 +196,7 @@ func (s DraftService) refreshDraftHistory(ctx context.Context, evidence Evidence
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
 	next.DocumentID = previous.DocumentID
+	next.DateConfirmation = previous.DateConfirmation
 	s.Fallback = nil
 	if s.CheckLedger != nil {
 		s.CheckLedger(evidence.Source.ShopID)
@@ -203,16 +205,20 @@ func (s DraftService) refreshDraftHistory(ctx context.Context, evidence Evidence
 		return "", err
 	}
 	if next.State != DraftReady || (next.Advice.Source != shopbrain.BookingHistory && next.Advice.Source != shopbrain.BookingRule) {
-		if next.Advice.HistoryStatus == "" || previous.Advice.HistoryStatus == next.Advice.HistoryStatus {
+		status, comparisons := next.Advice.HistoryStatus, next.Advice.LaterComparisons
+		if status == "" {
+			status = previous.Advice.HistoryStatus
+		}
+		if previous.Advice.HistoryStatus == status && slices.Equal(previous.Advice.LaterComparisons, comparisons) {
 			return previous.ID, nil
 		}
-		// A new explanation may be published, but it must keep the previous
+		// Updated review context must keep the previous
 		// amounts, accounts and Gemini attribution when no usable history was found.
-		status := next.Advice.HistoryStatus
 		id, version := next.ID, next.Version
 		next = previous
 		next.ID, next.PreviousID, next.Version = id, previous.ID, version
 		next.Advice.HistoryStatus = status
+		next.Advice.LaterComparisons = comparisons
 	}
 	if err := insertMissing(ctx, s.Store.draftsCollection(), next.ID, next); err != nil {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}

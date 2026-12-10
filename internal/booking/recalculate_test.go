@@ -24,12 +24,13 @@ func TestRefreshHistoryKeepsOriginalAmountsUntilUsableReferenceAppears(t *testin
 	}
 	lines := []shopbrain.BookingLine{{Code: "cash", Side: "C", AmountSatang: 10700}, {Code: "expense", Side: "D", AmountSatang: 10700}}
 	var hasReference bool
+	var comparisons []shopbrain.BookingReference
 	var fallbackCalls int
 	drafter := DraftService{Store: store, Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 		if hasReference {
 			return shopbrain.BookingAdvice{Source: shopbrain.BookingHistory, Lines: lines, Refs: []shopbrain.BookingReference{{ID: "september"}}}, nil
 		}
-		return shopbrain.BookingAdvice{Source: shopbrain.BookingNoHistory, HistoryStatus: "incomplete_example", Candidates: []shopbrain.CodeName{
+		return shopbrain.BookingAdvice{Source: shopbrain.BookingNoHistory, HistoryStatus: "incomplete_example", LaterComparisons: comparisons, Candidates: []shopbrain.CodeName{
 			{Code: "cash", Name: "เงินสดในมือ", Category: 1}, {Code: "expense", Name: "ค่าเช่ายานพาหนะ", Category: 5},
 		}}, nil
 	}, Fallback: func(context.Context, shopbrain.BookingBill, shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
@@ -75,12 +76,21 @@ func TestRefreshHistoryKeepsOriginalAmountsUntilUsableReferenceAppears(t *testin
 	if event := current.Events[len(current.Events)-1]; event.Reason != "booking_history_unchanged" || event.DraftVersion != first.Version || event.ResultID != first.ID {
 		t.Fatalf("history check event should refer to the retained draft: %+v", event)
 	}
-	hasReference = true
+	comparisons = []shopbrain.BookingReference{{ID: "november", DocumentDate: "2026-11-30"}}
 	queue(current, first)
+	current = run()
+	withComparison := read(current)
+	if withComparison.Version != first.Version+1 || withComparison.EvidenceID != first.EvidenceID || withComparison.Advice.Source != DraftAI ||
+		len(withComparison.Advice.Refs) != 0 || len(withComparison.Advice.LaterComparisons) != 1 || withComparison.Advice.LaterComparisons[0].ID != "november" ||
+		len(withComparison.Advice.Lines) != 2 || withComparison.Advice.Lines[0].AmountSatang != first.Advice.Lines[0].AmountSatang || fallbackCalls != 1 {
+		t.Fatalf("comparison refresh should retain the fallback without using later evidence: %+v", withComparison)
+	}
+	hasReference = true
+	queue(current, withComparison)
 	current = run()
 	got := read(current)
 	if got.Advice.Source != shopbrain.BookingHistory || len(got.Advice.Refs) != 1 || got.Advice.Refs[0].ID != "september" ||
-		got.Version != first.Version+1 || got.PreviousID != first.ID || got.EvidenceID != first.EvidenceID || fallbackCalls != 1 {
+		got.Version != withComparison.Version+1 || got.PreviousID != withComparison.ID || got.EvidenceID != first.EvidenceID || fallbackCalls != 1 {
 		t.Fatalf("history refresh did not use the saved evidence and new reference: %+v", got)
 	}
 	if event := current.Events[len(current.Events)-1]; event.Reason != "draft_recalculated" || event.DraftVersion != got.Version || event.ResultID != got.ID {

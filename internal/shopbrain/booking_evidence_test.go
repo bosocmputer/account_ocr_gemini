@@ -100,15 +100,22 @@ func TestBookingHistoryUsesOriginalDateAndSkipsIncompleteEntries(t *testing.T) {
 	future := purchase("november", 30, payee, "53000", 100)
 	future.DocumentRef, future.DocDate = "november-source", incomplete.DocDate
 	future.OriginalDate = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
-	future.DocFormat = "AQ-"
+	future.DocFormat = ""
+	otherPayee := future
+	otherPayee.GuidFixed, otherPayee.DocumentRef, otherPayee.Creditor = "other-payee", "other-source", creditor("C2", "0105500000002")
+	missingLines := future
+	missingLines.GuidFixed, missingLines.DocumentRef, missingLines.Details = "empty-november", "empty-november-source", nil
 	otherFormat := complete
 	otherFormat.GuidFixed, otherFormat.DocFormat = "different-format", "OTHER"
 	bill := bookingBillFixture()
 	bill.Date, bill.GroupID, bill.DocumentType = "2026-10-31", "october-source", "ใบสำคัญจ่าย"
 	opts := mechanicsOptions(day(10))
-	withoutExample := Build(m, []Journal{incomplete, future, otherFormat}, images, 0, opts).AdviseBooking(bill, nil)
+	withoutExample := Build(m, []Journal{incomplete, future, otherFormat, otherPayee, missingLines}, images, 0, opts).AdviseBooking(bill, nil)
 	if withoutExample.Source != BookingNoHistory || withoutExample.HistoryStatus != "incomplete_example" || len(withoutExample.Refs) != 0 {
 		t.Fatalf("incomplete or future entries became eligible: %+v", withoutExample)
+	}
+	if len(withoutExample.LaterComparisons) != 1 || withoutExample.LaterComparisons[0].ID != future.GuidFixed || withoutExample.LaterComparisons[0].DocumentDate != "2026-11-30" {
+		t.Fatalf("only the complete comparable November entry should be available for review: %+v", withoutExample.LaterComparisons)
 	}
 	got := Build(m, []Journal{complete, incomplete, future, otherFormat}, images, 0, opts).AdviseBooking(bill, nil)
 	if got.Source != BookingHistory || len(got.Refs) != 1 || got.Refs[0].ID != complete.GuidFixed ||
