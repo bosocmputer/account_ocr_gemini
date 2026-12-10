@@ -72,12 +72,19 @@ func TestRefreshHistoryKeepsOriginalAmountsUntilUsableReferenceAppears(t *testin
 	if got := read(current); got.ID != first.ID || got.Version != first.Version || fallbackCalls != 1 {
 		t.Fatalf("history check should have kept the original draft without Gemini: %+v", got)
 	}
+	if event := current.Events[len(current.Events)-1]; event.Reason != "booking_history_unchanged" || event.DraftVersion != first.Version || event.ResultID != first.ID {
+		t.Fatalf("history check event should refer to the retained draft: %+v", event)
+	}
 	hasReference = true
 	queue(current, first)
-	got := read(run())
+	current = run()
+	got := read(current)
 	if got.Advice.Source != shopbrain.BookingHistory || len(got.Advice.Refs) != 1 || got.Advice.Refs[0].ID != "september" ||
 		got.Version != first.Version+1 || got.PreviousID != first.ID || got.EvidenceID != first.EvidenceID || fallbackCalls != 1 {
 		t.Fatalf("history refresh did not use the saved evidence and new reference: %+v", got)
+	}
+	if event := current.Events[len(current.Events)-1]; event.Reason != "draft_recalculated" || event.DraftVersion != got.Version || event.ResultID != got.ID {
+		t.Fatalf("history refresh event should refer to the new draft: %+v", event)
 	}
 }
 

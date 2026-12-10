@@ -258,7 +258,11 @@ func (s *Store) transition(ctx context.Context, lease Lease, now time.Time, stat
 		Attempt: job.Attempt, At: now, Reason: reason, ResultID: resultID,
 	}
 	if recalc := job.Recalculation; recalc != nil {
-		event.Actor, event.DocumentID, event.DraftVersion = recalc.Actor, recalc.DocumentID, recalc.ExpectedVersion+1
+		event.Actor, event.DocumentID = recalc.Actor, recalc.DocumentID
+		event.DraftVersion = recalc.ExpectedVersion
+		if status == StatusCompleted && resultID == recalc.DraftID {
+			event.DraftVersion++
+		}
 	}
 	update := bson.M{
 		"$set":  set,
