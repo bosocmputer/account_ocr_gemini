@@ -30,6 +30,7 @@ type Handlers struct {
 	Authorize           func(context.Context, string, string) error
 	AuthorizePosting    func(context.Context, string, string) error
 	Resolve             ResolveSources
+	CheckSourceReview   func(context.Context, Source) error
 	ReviewActor         func(context.Context, string) (string, error)
 	ReviewAccounts      func(context.Context, string) ([]shopbrain.Account, error)
 	Ledger              func(context.Context, string, string) ([]LedgerJournal, error)
@@ -57,6 +58,9 @@ func (h Handlers) Register(routes *gin.RouterGroup) {
 	routes.GET("/jobs/:id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft", h.draft)
 	routes.GET("/jobs/:id/documents/:document_id/draft/versions", h.draftHistory)
+	if h.ReviewActor != nil && h.CheckSourceReview != nil {
+		routes.PUT("/sources/:group/review", h.reviewSource)
+	}
 	if h.ReviewActor != nil {
 		routes.POST("/jobs/:id/actions", h.readAction)
 		routes.POST("/jobs/:id/documents/:document_id/actions", h.documentAction)

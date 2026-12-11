@@ -58,6 +58,7 @@ type Draft struct {
 	Number           string                    `bson:"document_number,omitempty" json:"document_number,omitempty"`
 	DocumentDate     string                    `bson:"document_date,omitempty" json:"document_date,omitempty"`
 	PrintedDate      string                    `bson:"printed_date,omitempty" json:"printed_date,omitempty"`
+	SourceReview     *SourceReview             `bson:"source_review,omitempty" json:"source_review,omitempty"`
 	DateConfirmation *DocumentDateConfirmation `bson:"date_confirmation,omitempty" json:"date_confirmation,omitempty"`
 	DocumentType     string                    `bson:"document_type,omitempty" json:"document_type,omitempty"`
 	CounterpartyName string                    `bson:"counterparty_name,omitempty" json:"counterparty_name,omitempty"`
@@ -139,7 +140,7 @@ func (s DraftService) Draft(ctx context.Context, job Job) (string, error) {
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", &ProcessingError{Code: "draft_store_unavailable", Retryable: true}
 	}
-	return id, s.persistDraft(ctx, evidence, id, documentID, false)
+	return id, s.persistDraft(ctx, evidence, id, documentID, false, job.SourceReview)
 }
 
 func (s DraftService) draftGrouped(ctx context.Context, evidence Evidence, documents []GroupDocument) (string, error) {
@@ -162,7 +163,7 @@ func (s DraftService) draftGrouped(ctx context.Context, evidence Evidence, docum
 		if err != nil {
 			return "", err
 		}
-		if err := s.persistDraft(ctx, subset, document.DraftID, document.ID, true); err != nil {
+		if err := s.persistDraft(ctx, subset, document.DraftID, document.ID, true, nil); err != nil {
 			return "", err
 		}
 		written = true
@@ -170,8 +171,8 @@ func (s DraftService) draftGrouped(ctx context.Context, evidence Evidence, docum
 	return documents[0].DraftID, nil
 }
 
-func (s DraftService) persistDraft(ctx context.Context, evidence Evidence, id, documentID string, grouped bool) error {
-	draft := Draft{ID: id, Source: evidence.Source, EvidenceID: evidence.ID, Version: 1}
+func (s DraftService) persistDraft(ctx context.Context, evidence Evidence, id, documentID string, grouped bool, review *SourceReview) error {
+	draft := Draft{ID: id, Source: evidence.Source, EvidenceID: evidence.ID, Version: 1, SourceReview: review}
 	return s.computeDraft(ctx, evidence, draft, documentID, grouped)
 }
 
@@ -206,7 +207,11 @@ func (s DraftService) computeDraft(ctx context.Context, evidence Evidence, draft
 
 func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
 	if facts.mixed {
+		draft.SourceReview = nil
 		return s.decide(ctx, draft, bill, facts)
+	}
+	if draft.SourceReview != nil {
+		draft.SourceReview.Facts.apply(&bill, &facts)
 	}
 	related := relatedAction(bill.DocumentType)
 	if draft.DateConfirmation != nil {

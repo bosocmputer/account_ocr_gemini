@@ -86,6 +86,10 @@ func canRecalculate(job Job, draft Draft) bool {
 }
 
 func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, actor, confirmedDate string, historyOnly bool, now time.Time) (Job, error) {
+	return s.queueRecalculationWithReview(ctx, job, draft, actor, confirmedDate, historyOnly, now, nil)
+}
+
+func (s *Store) queueRecalculationWithReview(ctx context.Context, job Job, draft Draft, actor, confirmedDate string, historyOnly bool, now time.Time, review *SourceReview) (Job, error) {
 	now = now.UTC()
 	recalc := DraftRecalculation{
 		DocumentID: draft.DocumentID, RootID: job.rootDraftID(draft.DocumentID), PreviousID: draft.ID,
@@ -102,16 +106,22 @@ func (s *Store) queueRecalculation(ctx context.Context, job Job, draft Draft, ac
 	}
 	filter := jobScope(job.Source.ShopID, job.ID)
 	filter["revision"] = job.Revision
+	update := bson.M{"recalculation": recalc, "status": StatusQueued, "stage_attempt": 0,
+		"next_attempt_at": now, "updated_at": now, "interactive": true}
+	if review != nil {
+		event.Reason = "source_document_reviewed"
+		update["source_review"] = review
+	}
 	var updated Job
 	err := s.jobs.FindOneAndUpdate(ctx, filter, bson.M{
-		"$set": bson.M{"recalculation": recalc, "status": StatusQueued, "stage_attempt": 0,
-			"next_attempt_at": now, "updated_at": now, "interactive": true},
+		"$set":  update,
 		"$inc":  bson.M{"revision": 1},
 		"$push": bson.M{"events": event},
 	}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&updated)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		current, err := s.Get(ctx, job.Source.ShopID, job.ID)
-		if err == nil && !current.Recalculation.matches(recalc.DocumentID, recalc.ExpectedVersion, recalc.ConfirmedDate, recalc.HistoryOnly) {
+		if err == nil && (!current.Recalculation.matches(recalc.DocumentID, recalc.ExpectedVersion, recalc.ConfirmedDate, recalc.HistoryOnly) ||
+			(review != nil && !sameSourceReview(current.SourceReview, *review))) {
 			err = ErrVersionConflict
 		}
 		return current, err
@@ -170,9 +180,12 @@ func (s DraftService) recalculate(ctx context.Context, job Job, evidence Evidenc
 		ID: recalc.DraftID, Source: evidence.Source, EvidenceID: evidence.ID,
 		PreviousID: recalc.PreviousID, Version: recalc.ExpectedVersion + 1,
 	}
+	if job.Grouping == nil {
+		draft.SourceReview = job.SourceReview
+	}
 	if recalc.ConfirmedDate != "" {
 		draft.DateConfirmation = &DocumentDateConfirmation{Date: recalc.ConfirmedDate, Actor: recalc.Actor}
-	} else {
+	} else if draft.SourceReview == nil || draft.SourceReview.Facts.Date == "" || sameSourceReview(previous.SourceReview, *draft.SourceReview) {
 		draft.DateConfirmation = previous.DateConfirmation
 	}
 	if recalc.HistoryOnly {

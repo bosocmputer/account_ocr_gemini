@@ -137,3 +137,28 @@ func (c *Catalog) blobIdentity(shopID, raw string) (string, bool) {
 	u.Host, u.RawQuery, u.ForceQuery = c.blobHost, version.Encode(), false
 	return u.String(), true
 }
+
+// CheckReviewable binds the review to the same files the worker will read.
+func (c *Catalog) CheckReviewable(ctx context.Context, source Source) error {
+	var row struct {
+		ID         string     `bson:"guidfixed"`
+		Pages      []BlobPage `bson:"imagereferences"`
+		References bson.A     `bson:"references"`
+	}
+	filter := bson.M{"shopid": source.ShopID, "guidfixed": source.GroupID, "deletedat": nil}
+	projection := bson.M{"guidfixed": 1, "imagereferences": 1, "references": 1, "_id": 0}
+	if err := c.groups.FindOne(ctx, filter, options.FindOne().SetProjection(projection)).Decode(&row); err != nil {
+		return mapNotFound(err)
+	}
+	if len(row.References) != 0 {
+		return ErrLedgerExists
+	}
+	if len(row.Pages) != 1 {
+		return ErrVersionConflict
+	}
+	manifest, ok := c.manifest(source.ShopID, imageGroup{ID: row.ID, Pages: row.Pages})
+	if !ok || manifest.Source != source {
+		return ErrSourceChanged
+	}
+	return nil
+}

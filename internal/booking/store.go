@@ -68,6 +68,10 @@ func (s *Store) Submit(ctx context.Context, source Source, now time.Time) (Job, 
 }
 
 func (s *Store) submit(ctx context.Context, source Source, now time.Time, origin *JobOrigin, interactive bool) (Job, error) {
+	return s.submitWithReview(ctx, source, now, origin, interactive, nil)
+}
+
+func (s *Store) submitWithReview(ctx context.Context, source Source, now time.Time, origin *JobOrigin, interactive bool, review *SourceReview) (Job, error) {
 	if !source.valid() {
 		return Job{}, ErrInput
 	}
@@ -78,6 +82,10 @@ func (s *Store) submit(ctx context.Context, source Source, now time.Time, origin
 		ID: uuid.NewString(), Source: source, Status: StatusQueued, Stage: StageEvidence, Origin: origin,
 		Revision: 1, CreatedAt: now, UpdatedAt: now, NextAttemptAt: &now,
 		Events: []Event{{Sequence: 1, Stage: StageEvidence, Status: StatusQueued, At: now}},
+	}
+	if review != nil {
+		queued.SourceReview = review
+		queued.Events[0].Reason, queued.Events[0].Actor = "source_document_reviewed", review.Actor
 	}
 	update := bson.M{"$setOnInsert": queued}
 	if interactive {

@@ -106,7 +106,7 @@ func registerBooking(router *gin.RouterGroup, verifier *shopbrain.OwnerVerifier,
 	}
 	ledger := booking.NewJournalReader(storage.GetMongoDB().Collection(storage.JournalsCollectionName))
 	handlers := booking.Handlers{
-		Store: store, Resolve: catalog.Resolve,
+		Store: store, Resolve: catalog.Resolve, CheckSourceReview: catalog.CheckReviewable,
 		DisablePosting: os.Getenv("BOOKING_POST_ENABLED") != "true",
 		ReviewActor:    verifier.AuditUsername, ReviewAccounts: shopbrain.LoadBookingAccounts,
 		Ledger: ledger.FindByNumber, OriginalLedger: ledger.FindByID,

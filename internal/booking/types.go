@@ -85,6 +85,7 @@ type Job struct {
 	ReviewHeads      map[string]string              `bson:"review_heads,omitempty" json:"-"`
 	Recalculation    *DraftRecalculation            `bson:"recalculation,omitempty" json:"recalculation,omitempty"`
 	OriginalJournals map[string]OriginalJournalLink `bson:"original_journals,omitempty" json:"-"`
+	SourceReview     *SourceReview                  `bson:"source_review,omitempty" json:"source_review,omitempty"`
 	SaveAttempts     []SaveAttempt                  `bson:"save_attempts,omitempty" json:"save_attempts,omitempty"`
 	Events           []Event                        `bson:"events" json:"events"`
 }
