@@ -491,7 +491,8 @@ func (h Handlers) checkLedgerSave(ctx context.Context, job Job, attempt SaveAtte
 	reason := "save_confirmed"
 	if len(journals) != 1 || err != nil || !attempt.matchesProof(proof, journalReferenceProof(ledger)) || !identifier.MatchString(ledger.ID) ||
 		(journalID != "" && ledger.ID != journalID) ||
-		(ledger.CreatedAt.IsZero() && ledger.UpdatedAt.IsZero()) {
+		attempt.StartedAt.IsZero() || ledger.CreatedAt.IsZero() ||
+		ledger.CreatedAt.Before(attempt.StartedAt.Truncate(time.Millisecond)) {
 		if !recordMismatch {
 			return attempt, true, nil
 		}

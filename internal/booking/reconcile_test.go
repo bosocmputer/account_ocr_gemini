@@ -157,11 +157,33 @@ func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.
 	if err != nil || stillPending.saveFor(attempt.DocumentID).State != SaveAwaiting || invalidations != 0 {
 		t.Fatalf("partially visible journal should stay pending: %+v, %v", stillPending, err)
 	}
-	visibleJournal = &ledgerRow
+	oldJournal := ledgerRow
+	oldJournal.CreatedAt = attempt.StartedAt.Add(-time.Second)
+	oldJournal.UpdatedAt = now
+	visibleJournal = &oldJournal
 	if err := h.reconcileDueSaves(ctx, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	stillPending, err = s.Get(ctx, "shop-a", job.ID)
+	if err != nil || stillPending.saveFor(attempt.DocumentID).State != SaveAwaiting || invalidations != 0 {
+		t.Fatalf("a preexisting matching journal was mistaken for this save: %+v, %v", stillPending, err)
+	}
+	unknownCreation := ledgerRow
+	unknownCreation.CreatedAt = time.Time{}
+	unknownCreation.UpdatedAt = now
+	visibleJournal = &unknownCreation
 	if err := h.reconcileDueSaves(ctx, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	stillPending, err = s.Get(ctx, "shop-a", job.ID)
+	if err != nil || stillPending.saveFor(attempt.DocumentID).State != SaveAwaiting || invalidations != 0 {
+		t.Fatalf("an edit timestamp alone cannot prove a new posting: %+v, %v", stillPending, err)
+	}
+	visibleJournal = &ledgerRow
+	if err := h.reconcileDueSaves(ctx, now.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.reconcileDueSaves(ctx, now.Add(5*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	result, err := s.Get(ctx, "shop-a", job.ID)
@@ -170,7 +192,7 @@ func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.
 	}
 	got := result.saveFor(attempt.DocumentID)
 	last := result.Events[len(result.Events)-1]
-	if got == nil || got.State != SaveConfirmed || got.JournalID != ledgerRow.ID || got.Actor != attempt.Actor || reads != 3 || invalidations != 1 || last.Reason != "save_confirmed" || last.Actor != "ระบบ" {
+	if got == nil || got.State != SaveConfirmed || got.JournalID != ledgerRow.ID || got.Actor != attempt.Actor || reads != 5 || invalidations != 1 || last.Reason != "save_confirmed" || last.Actor != "ระบบ" {
 		t.Fatalf("background verification did not preserve the reservation and audit trail: %+v, %+v, reads %d, invalidations %d", got, last, reads, invalidations)
 	}
 }
