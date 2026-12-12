@@ -84,15 +84,31 @@ func SelectBookingHoldout(journals []Journal, groups map[string]ImageGroup, cuto
 	groupRefs := make(map[string]map[string]struct{}, len(lateGroups))
 	heldoutInvoices := make(map[holdoutInvoiceKey]int)
 	groupInvoices := make(map[string]map[holdoutInvoiceKey]struct{}, len(lateGroups))
-	for groupID, journal := range lateGroups {
+	// A held-out source can contain journals on both sides of the cutoff.
+	// Keep every identity for exclusion, even when the group cannot be scored.
+	for _, journal := range journals {
+		if _, heldOut := lateGroups[journal.DocumentRef]; !heldOut || strings.TrimSpace(journal.BatchID) != "" {
+			continue
+		}
+		invoices := holdoutInvoiceKeys(journal)
+		if len(invoices) == 0 {
+			continue
+		}
+		if groupInvoices[journal.DocumentRef] == nil {
+			groupInvoices[journal.DocumentRef] = invoices
+			continue
+		}
+		for invoice := range invoices {
+			groupInvoices[journal.DocumentRef][invoice] = struct{}{}
+		}
+	}
+	for groupID := range lateGroups {
 		refs := holdoutFileKeys(groups[groupID])
 		groupRefs[groupID] = refs
 		for ref := range refs {
 			heldoutRefs[ref]++
 		}
-		invoices := holdoutInvoiceKeys(journal)
-		groupInvoices[groupID] = invoices
-		for invoice := range invoices {
+		for invoice := range groupInvoices[groupID] {
 			heldoutInvoices[invoice]++
 		}
 	}

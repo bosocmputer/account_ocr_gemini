@@ -99,3 +99,42 @@ func TestBookingHoldoutExcludesReuploadedTaxInvoiceWithDifferentFileIDs(t *testi
 		t.Fatalf("unexpected invoice overlap: history=%d cases=%d summary=%+v", len(result.History), len(result.Documents), result.Summary)
 	}
 }
+
+func TestBookingHoldoutTracksEveryInvoiceInAnAmbiguousGroup(t *testing.T) {
+	date := time.Date(2026, 11, 1, 3, 0, 0, 0, time.UTC)
+	cutoff := date.AddDate(0, 0, 10)
+	raw := func(value any) bson.RawValue {
+		t.Helper()
+		kind, data, err := bson.MarshalValue(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bson.RawValue{Type: kind, Value: data}
+	}
+	const supplier = "0105500000001"
+	row := func(id, group, number string, savedAt time.Time) Journal {
+		return Journal{GuidFixed: id, DocumentRef: group, CreatedAt: savedAt, DebtAccountType: 1,
+			Creditor: &rawParty{Code: supplier, TaxID: supplier},
+			Vats:     []rawVat{{VatDocNo: raw(number), VatDate: raw(date), CustTaxID: supplier}},
+		}
+	}
+	groups := map[string]ImageGroup{}
+	for _, id := range []string{"earlier", "earlier-other", "ambiguous", "copy", "unrelated", "before-copy"} {
+		groups[id] = ImageGroup{ImageReferences: []rawImageRef{{DocumentImageGUID: id, ImageURI: "https://store.invalid/" + id + ".pdf"}}}
+	}
+	history := row("earlier", "earlier", "INV-A", date)
+	otherHistory := row("earlier-other", "earlier-other", "INV-B", date)
+	beforeCutoff := row("before", "ambiguous", "INV-D", date)
+	historicalCopy := row("before-copy", "before-copy", "INV-D", date)
+	first := row("first", "ambiguous", "INV-A", cutoff)
+	second := row("second", "ambiguous", "INV-B", cutoff)
+	copy := row("copy", "copy", "INV-A", cutoff)
+	unrelated := row("unrelated", "unrelated", "INV-C", cutoff)
+	for _, rows := range [][]Journal{{history, otherHistory, beforeCutoff, historicalCopy, first, second, copy, unrelated}, {history, otherHistory, beforeCutoff, historicalCopy, second, first, copy, unrelated}} {
+		got := SelectBookingHoldout(rows, groups, cutoff)
+		if len(got.History) != 0 || len(got.Documents) != 1 || got.Documents[0].GuidFixed != "unrelated" ||
+			got.Summary.AmbiguousGroups != 1 || got.Summary.DuplicateInvoiceGroups != 1 || got.Summary.HistoryDuplicates != 1 || got.Summary.HistoryInvoiceDuplicates != 3 {
+			t.Fatalf("overlap should be independent of journal order: history=%d candidates=%d summary=%+v", len(got.History), len(got.Documents), got.Summary)
+		}
+	}
+}
