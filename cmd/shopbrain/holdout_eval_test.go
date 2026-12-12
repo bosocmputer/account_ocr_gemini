@@ -41,6 +41,10 @@ func TestHoldoutPartialReplayScoresOnlyApprovedDocuments(t *testing.T) {
 		result.Metrics.Shops[scope.Shops[0].ID].Cases != 1 {
 		t.Fatalf("partial results counted unreviewed documents: %+v, %v", result, err)
 	}
+	capture.Result.Basis = invoiceDedupHoldoutBasis
+	if old, err := capture.score(approved, true); err != nil || old.Basis != invoiceDedupHoldoutBasis {
+		t.Fatalf("replay should preserve the previous evaluation basis: %+v, %v", old, err)
+	}
 	approved.Shops[0].Documents[0].FileSHA256 = []string{strings.Repeat("f", 64)}
 	if _, err := capture.score(approved, true); err == nil {
 		t.Fatal("partial replay accepted different original bytes")

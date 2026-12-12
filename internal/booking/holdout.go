@@ -285,7 +285,7 @@ func (e HoldoutEvaluator) evaluate(ctx context.Context, item HoldoutCase, report
 			outcome.Pages = append(outcome.Pages, read.Fields)
 		}
 	}
-	bill, facts, err := readBillFromPages(item.GroupID, len(pages), func(index int) (ExtractedPage, error) {
+	bill, facts, err := readBillFromEvidencePages(item.GroupID, evidenceSchemaVersion, len(pages), func(index int) (ExtractedPage, error) {
 		return pages[index], nil
 	})
 	if err != nil {

@@ -228,3 +228,32 @@ func TestHoldoutCapsFallbackAndDoesNotRescoreTheSameImage(t *testing.T) {
 		t.Fatalf("fallback or duplicate was not bounded: %+v %v, reads %d, fallbacks %d", report, err, reads, fallbacks)
 	}
 }
+
+func TestHoldoutUsesProductionPaymentVoucherPartyRoles(t *testing.T) {
+	read := fixtureExtractedPage()
+	read.Fields["document_type"] = Observed{State: ObservationFound, Text: "ใบสำคัญจ่าย"}
+	read.Fields["seller_name"] = Observed{State: ObservationFound, Text: "บริษัทผู้จ่าย"}
+	read.Fields["seller_tax_id"] = Observed{State: ObservationFound, Text: "0123456789123"}
+	read.Fields["buyer_name"] = Observed{State: ObservationFound, Text: "ผู้รับเงิน"}
+	read.Fields["buyer_tax_id"] = Observed{State: ObservationFound, Text: "1234567890123"}
+	var advised shopbrain.BookingBill
+	var captured HoldoutObservation
+	evaluator := HoldoutEvaluator{
+		Extract: func(context.Context, Media) (ExtractedPage, error) { return read, nil },
+		Drafts: DraftService{Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+			advised = bill
+			return shopbrain.BookingAdvice{}, nil
+		}},
+		Observe: func(outcome HoldoutObservation) { captured = outcome },
+	}
+	_, err := evaluator.Run(context.Background(), []HoldoutCase{
+		{ShopID: "shop-a", GroupID: "voucher", Files: [][]byte{{0xFF, 0xD8, 0xFF, 0xE0}}},
+	}, HoldoutLimits{Pages: 1})
+	if err != nil || advised.BuyerName != "บริษัทผู้จ่าย" || advised.BuyerTaxID != "0123456789123" ||
+		advised.SellerName != "ผู้รับเงิน" || advised.SellerTaxID != "1234567890123" {
+		t.Fatalf("booking decision received incorrect voucher roles: %+v, capture failure %s, error %v", advised, captured.Failure, err)
+	}
+	if captured.Pages[0]["seller_tax_id"].Text != "0123456789123" || captured.Pages[0]["buyer_tax_id"].Text != "1234567890123" {
+		t.Fatal("scoring should keep fields as the OCR reported them")
+	}
+}

@@ -47,7 +47,12 @@ func (capture holdoutCapture) score(reviewed evaluationManifest, allowPartial bo
 	result.Metrics.Shops = nil
 	result.Metrics.GeminiUsage = nil
 	result.Metrics.VerifiedReadyDrafts = 0
-	if capture.Version != holdoutCaptureVersion || (result.Basis != holdoutBasis && result.Basis != legacyHoldoutBasis) || result.Model == "" || len(reviewed.Shops) == 0 {
+	if capture.Version != holdoutCaptureVersion || result.Model == "" || len(reviewed.Shops) == 0 {
+		return holdoutResult{}, fmt.Errorf("capture and reviewed manifest use different scopes or formats")
+	}
+	switch result.Basis {
+	case holdoutBasis, invoiceDedupHoldoutBasis, legacyHoldoutBasis:
+	default:
 		return holdoutResult{}, fmt.Errorf("capture and reviewed manifest use different scopes or formats")
 	}
 	type capturedDocument struct {

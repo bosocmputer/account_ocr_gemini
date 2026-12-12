@@ -92,8 +92,9 @@ func openEvaluationScope(path string, reviewed bool) (evaluationManifest, error)
 }
 
 const (
-	legacyHoldoutBasis = "frozen_journal_history_current_chart_no_custom_rules"
-	holdoutBasis       = "frozen_journal_history_invoice_dedup_current_chart_no_custom_rules"
+	legacyHoldoutBasis       = "frozen_journal_history_current_chart_no_custom_rules"
+	invoiceDedupHoldoutBasis = "frozen_journal_history_invoice_dedup_current_chart_no_custom_rules"
+	holdoutBasis             = "frozen_journal_history_invoice_dedup_current_chart_no_custom_rules_canonical_voucher_roles"
 )
 
 type holdoutResult struct {

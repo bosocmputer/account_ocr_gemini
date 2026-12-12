@@ -29,7 +29,7 @@ type billRead struct {
 
 func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.BookingBill, billRead, error) {
 	passwordRequired := false
-	bill, facts, err := readBillFromPages(evidence.Source.GroupID, len(evidence.Pages), func(index int) (ExtractedPage, error) {
+	bill, facts, err := readBillFromEvidencePages(evidence.Source.GroupID, evidence.Schema, len(evidence.Pages), func(index int) (ExtractedPage, error) {
 		ref := evidence.Pages[index]
 		passwordRequired = passwordRequired || ref.ErrorCode == pdfPasswordRequired
 		if ref.ReadID == "" {
@@ -38,8 +38,13 @@ func (s *Store) readBill(ctx context.Context, evidence Evidence) (shopbrain.Book
 		return s.GetPage(ctx, evidence.Source.ShopID, ref.ReadID)
 	})
 	facts.pdfPasswordRequired = passwordRequired
+	return bill, facts, err
+}
+
+func readBillFromEvidencePages(groupID, schema string, pageCount int, read func(int) (ExtractedPage, error)) (shopbrain.BookingBill, billRead, error) {
+	bill, facts, err := readBillFromPages(groupID, pageCount, read)
 	if err == nil && isPaymentVoucher(bill.DocumentType) {
-		normalizeVoucherParties(evidence.Schema, &bill, &facts)
+		normalizeVoucherParties(schema, &bill, &facts)
 	}
 	return bill, facts, err
 }
