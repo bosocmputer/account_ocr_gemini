@@ -27,7 +27,13 @@ func TestReviewedSourceRecalculatesDraftWithConfirmedFacts(t *testing.T) {
 			{Code: "cash", Side: "C", AmountSatang: 10700}, {Code: "expense", Side: "D", AmountSatang: 10700},
 		}}, nil
 	}}
-	worker := NewWorker(store, testProcessor{draft: drafter.Draft})
+	failDraft := false
+	worker := NewWorker(store, testProcessor{draft: func(ctx context.Context, job Job) (string, error) {
+		if failDraft {
+			return "", &ProcessingError{Code: "test_provider_failure"}
+		}
+		return drafter.Draft(ctx, job)
+	}})
 	run := func() Job {
 		t.Helper()
 		if ran, err := worker.RunOne(ctx, job.Source.ShopID); !ran || err != nil {
@@ -55,8 +61,28 @@ func TestReviewedSourceRecalculatesDraftWithConfirmedFacts(t *testing.T) {
 	if err != nil || duplicate.Revision != queued.Revision {
 		t.Fatalf("a retry changed the job: %+v %v", duplicate, err)
 	}
-	draft, err := store.documentDraft(ctx, run(), "")
-	if err != nil || draft.Version != 2 || draft.SourceReview == nil || draft.SourceReview.Actor != "operator" ||
+	failDraft = true
+	failed := run()
+	prior, err := store.documentDraft(ctx, failed, "")
+	if err != nil || prior.Version != 1 || !hasUnappliedSourceReview(failed, prior) {
+		t.Fatalf("a failed recalculation should retain the previous draft: %+v %v", prior, err)
+	}
+	staleRetry, err := store.saveSourceReview(ctx, job.Source, queued.Revision, review)
+	if err != nil || staleRetry.Revision != failed.Revision {
+		t.Fatalf("a delayed duplicate should not start another recalculation: %+v %v", staleRetry, err)
+	}
+	failDraft = false
+	retry, err := store.saveSourceReview(ctx, job.Source, failed.Revision, review)
+	if err != nil || retry.Status != StatusQueued || retry.Revision <= failed.Revision {
+		t.Fatalf("a fresh retry should requeue: %+v %v", retry, err)
+	}
+	current = run()
+	repeated, err := store.saveSourceReview(ctx, job.Source, current.Revision, review)
+	if err != nil || repeated.Revision != current.Revision {
+		t.Fatalf("submitting a successfully applied review should reuse the draft: %+v %v", repeated, err)
+	}
+	draft, err := store.documentDraft(ctx, current, "")
+	if err != nil || draft.Version != 2 || hasUnappliedSourceReview(current, draft) || draft.SourceReview == nil || draft.SourceReview.Actor != "operator" ||
 		draft.Number != "CONFIRMED" || advised.Date != "2026-10-17" || advised.SellerName != "Reviewed Seller" ||
 		advised.TotalSatang != total || observedSatang(advised.VATSatang) != vat || draft.EvidenceID != evidenceID {
 		t.Fatalf("draft did not use the confirmed facts and retained evidence: %+v; advice input %+v; error %v", draft, advised, err)

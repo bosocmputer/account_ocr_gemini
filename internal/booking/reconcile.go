@@ -354,7 +354,7 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		writeError(c, err)
 		return
 	}
-	if draft.Version != req.ExpectedVersion || job.Status != StatusCompleted || draft.State == DraftGrouping {
+	if draft.Version != req.ExpectedVersion || job.Status != StatusCompleted || draft.State == DraftGrouping || hasUnappliedSourceReview(job, draft) {
 		writeError(c, ErrVersionConflict)
 		return
 	}

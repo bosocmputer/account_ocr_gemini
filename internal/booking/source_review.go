@@ -94,6 +94,12 @@ func sameSourceReview(a *SourceReview, b SourceReview) bool {
 	return a != nil && a.Actor == b.Actor && reflect.DeepEqual(a.Facts, b.Facts)
 }
 
+func hasUnappliedSourceReview(job Job, draft Draft) bool {
+	review := job.SourceReview
+	return job.Grouping == nil && draft.DocumentID != "" && review != nil &&
+		(!sameSourceReview(draft.SourceReview, *review) || !draft.SourceReview.At.Equal(review.At))
+}
+
 func (s *Store) saveSourceReview(ctx context.Context, source Source, revision int64, review SourceReview) (Job, error) {
 	job, err := s.FindSource(ctx, source)
 	if errors.Is(err, ErrNotFound) && revision == 0 {
@@ -106,7 +112,10 @@ func (s *Store) saveSourceReview(ctx context.Context, source Source, revision in
 	if err != nil {
 		return Job{}, err
 	}
-	if sameSourceReview(job.SourceReview, review) {
+	repeated := sameSourceReview(job.SourceReview, review)
+	// A delayed duplicate still acknowledges the original request. Only a
+	// request based on the current revision can retry a failed calculation.
+	if repeated && (job.Revision != revision || job.Status != StatusCompleted || job.Grouping != nil) {
 		return job, nil
 	}
 	if job.Revision != revision || job.Grouping != nil {
@@ -116,6 +125,9 @@ func (s *Store) saveSourceReview(ctx context.Context, source Source, revision in
 		draft, err := s.documentDraft(ctx, job, "")
 		if err != nil {
 			return Job{}, err
+		}
+		if repeated && !hasUnappliedSourceReview(job, draft) {
+			return job, nil
 		}
 		if !canRecalculate(job, draft) {
 			return Job{}, ErrVersionConflict
