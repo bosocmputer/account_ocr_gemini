@@ -149,7 +149,7 @@ func (s *Store) reserveSave(ctx context.Context, job Job, draft Draft, attempt S
 			}
 		}
 		if job.Status != StatusCompleted || job.activeDraftID(job.rootDraftID(draft.DocumentID)) != selected || groupingVersion(job) != groupingVersion(initial) ||
-			job.ReviewHeads[draft.ID] != initial.ReviewHeads[draft.ID] {
+			job.ReviewHeads[draft.ID] != initial.ReviewHeads[draft.ID] || hasUnappliedSourceReview(job, draft) {
 			return SaveAttempt{}, false, ErrVersionConflict
 		}
 		filter := jobScope(job.Source.ShopID, job.ID)

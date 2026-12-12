@@ -67,6 +67,13 @@ func TestReviewedSourceRecalculatesDraftWithConfirmedFacts(t *testing.T) {
 	if err != nil || prior.Version != 1 || !hasUnappliedSourceReview(failed, prior) {
 		t.Fatalf("a failed recalculation should retain the previous draft: %+v %v", prior, err)
 	}
+	// A save can pass the HTTP checks before the new review, then lose its
+	// revision check after recalculation fails and leaves the same draft head.
+	attempt := SaveAttempt{ID: "stale-reservation", DocumentID: prior.DocumentID, DraftID: prior.ID,
+		DraftVersion: prior.Version, DocNo: "PV-1", State: SaveAwaiting, StartedAt: time.Now().UTC()}
+	if _, reserved, err := store.reserveSave(ctx, current, prior, attempt); reserved || !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("the earlier draft must not acquire a reservation: reserved=%t err=%v", reserved, err)
+	}
 	staleRetry, err := store.saveSourceReview(ctx, job.Source, queued.Revision, review)
 	if err != nil || staleRetry.Revision != failed.Revision {
 		t.Fatalf("a delayed duplicate should not start another recalculation: %+v %v", staleRetry, err)
