@@ -245,7 +245,17 @@ func (h Handlers) grouping(c *gin.Context) {
 		writeError(c, ErrInput)
 		return
 	}
-	job, err := h.Store.SetGrouping(c.Request.Context(), req.ShopID, c.Param("id"), *req.ExpectedVersion, req.Documents, time.Now())
+	ctx := c.Request.Context()
+	job, err := h.Store.Get(ctx, req.ShopID, c.Param("id"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if err := h.checkCurrentSource(ctx, job.Source); err != nil {
+		writeError(c, err)
+		return
+	}
+	job, err = h.Store.setGrouping(ctx, job, *req.ExpectedVersion, req.Documents, time.Now())
 	if err != nil {
 		writeError(c, err)
 		return

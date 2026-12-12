@@ -36,8 +36,16 @@ func TestRegroupingReusesEvidenceAndProducesIndependentDrafts(t *testing.T) {
 		t.Fatalf("initial grouping decision: %t %v", ran, err)
 	}
 	router := gin.New()
-	Handlers{Store: s, Authorize: func(context.Context, string, string) error { return nil }}.
-		Register(router.Group("/billscan/api/v1/booking"))
+	current := job.Source
+	Handlers{
+		Store: s, Authorize: func(context.Context, string, string) error { return nil },
+		Resolve: func(_ context.Context, shopID string, groups []string) (map[string]Source, error) {
+			if shopID != job.Source.ShopID || len(groups) != 1 || groups[0] != job.Source.GroupID {
+				t.Fatalf("unexpected source check: %s %v", shopID, groups)
+			}
+			return map[string]Source{current.GroupID: current}, nil
+		},
+	}.Register(router.Group("/billscan/api/v1/booking"))
 	path := "/jobs/" + job.ID + "/grouping"
 	invalid := requestBooking(router, "PUT", path, "fixture", `{"shopid":"shop-a","expected_version":0,"documents":[[1],[1]]}`)
 	if invalid.Code != http.StatusBadRequest {
@@ -82,5 +90,23 @@ func TestRegroupingReusesEvidenceAndProducesIndependentDrafts(t *testing.T) {
 			err != nil || actual.Number != want || actual.DocumentID != document.ID || actual.EvidenceID != evidenceID {
 			t.Fatalf("draft %s: %d %s %v", want, result.Code, result.Body, err)
 		}
+	}
+
+	before, err := s.Get(ctx, job.Source.ShopID, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Version = strings.Repeat("e", 64)
+	stale := requestBooking(router, "PUT", path, "fixture", `{"shopid":"shop-a","expected_version":1,"documents":[[1,2]]}`)
+	if stale.Code != http.StatusConflict || !strings.Contains(stale.Body.String(), `"source_changed"`) {
+		t.Fatalf("regrouping a replaced source should fail: %d %s", stale.Code, stale.Body)
+	}
+	replayed := requestBooking(router, "PUT", path, "fixture", body)
+	if replayed.Code != http.StatusConflict || !strings.Contains(replayed.Body.String(), `"source_changed"`) {
+		t.Fatalf("an identical replay cannot acknowledge stale grouping: %d %s", replayed.Code, replayed.Body)
+	}
+	after, err := s.Get(ctx, job.Source.ShopID, job.ID)
+	if err != nil || after.Revision != before.Revision || after.Status != StatusCompleted {
+		t.Fatalf("stale grouping changed the original job: before revision %d, after revision %d status %s, error %v", before.Revision, after.Revision, after.Status, err)
 	}
 }

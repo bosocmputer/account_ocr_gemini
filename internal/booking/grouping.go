@@ -28,10 +28,14 @@ func (s *Store) SetGrouping(ctx context.Context, shopID, jobID string, expected 
 	if err != nil {
 		return Job{}, err
 	}
+	return s.setGrouping(ctx, job, expected, groups, now)
+}
+
+func (s *Store) setGrouping(ctx context.Context, job Job, expected int64, groups [][]int, now time.Time) (Job, error) {
 	if job.EvidenceID == "" {
 		return Job{}, ErrVersionConflict
 	}
-	evidence, err := s.GetEvidence(ctx, shopID, job.EvidenceID)
+	evidence, err := s.GetEvidence(ctx, job.Source.ShopID, job.EvidenceID)
 	if err != nil {
 		return Job{}, err
 	}
@@ -55,7 +59,7 @@ func (s *Store) SetGrouping(ctx context.Context, shopID, jobID string, expected 
 	if expected != version || job.Stage != StageDraft || (job.Status != StatusCompleted && job.Status != StatusNeedsAction) {
 		return Job{}, ErrVersionConflict
 	}
-	filter := jobScope(shopID, jobID)
+	filter := jobScope(job.Source.ShopID, job.ID)
 	filter["revision"] = job.Revision
 	now = now.UTC()
 	update := bson.M{
@@ -76,7 +80,7 @@ func (s *Store) SetGrouping(ctx context.Context, shopID, jobID string, expected 
 		s.logJobEvent(ctx, current, current.Events[len(current.Events)-1])
 	}
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		current, err = s.Get(ctx, shopID, jobID)
+		current, err = s.Get(ctx, job.Source.ShopID, job.ID)
 		if err == nil && current.Grouping != nil && sameDocuments(current.Grouping.Documents, documents) {
 			return current, nil
 		}
