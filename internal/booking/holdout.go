@@ -451,8 +451,23 @@ func (s *HoldoutShopReport) scoreDraft(label HoldoutLabel, draft HoldoutObservat
 		s.ReviewTimes.Count++
 		s.ReviewTimes.TotalMilliseconds += *label.ReviewMilliseconds
 	}
-	return draft.Failure == "" && draft.State == DraftReady && label.State == DraftReady && matchedLines &&
+	return draft.Failure == "" && draft.State == DraftReady && label.State == DraftReady && matchedLines && holdoutBalanced(draft.Lines) &&
 		matchedVAT && completeHoldoutTax(label.VAT) && matchedWHT && completeHoldoutTax(label.WHT)
+}
+
+// A captured draft and a reviewer can agree on an incomplete journal.
+// Keep per-field matches, but require the same balance checks as live drafts.
+func holdoutBalanced(lines []shopbrain.BookingLine) bool {
+	var debit int64
+	for _, line := range lines {
+		if line.Side == "D" {
+			if line.AmountSatang <= 0 || line.AmountSatang > maxExactSatang-debit {
+				return false
+			}
+			debit += line.AmountSatang
+		}
+	}
+	return balancedLines(lines, debit)
 }
 
 func completeHoldoutTax(label *HoldoutTaxLabel) bool {
@@ -472,7 +487,7 @@ func holdoutLineTotals(lines []shopbrain.BookingLine) (map[[2]string]int64, bool
 }
 
 func holdoutTaxMatch(label HoldoutTaxLabel, tax TaxReview) bool {
-	return (tax.State == DraftReady || tax.State == TaxNotApplicable) &&
+	return (tax.State == DraftReady || (tax.State == TaxNotApplicable && *label.Amount == 0)) &&
 		tax.AmountSatang != nil && *tax.AmountSatang == *label.Amount &&
 		(label.Base == nil || (tax.BaseSatang != nil && *tax.BaseSatang == *label.Base))
 }

@@ -103,6 +103,32 @@ func TestHoldoutCountsVerifiedReadyDraftsOnlyWithCompleteAccountingLabels(t *tes
 	label := HoldoutLabel{State: DraftReady, Lines: lines, Pages: pages, VAT: &HoldoutTaxLabel{Amount: &zero}, WHT: &HoldoutTaxLabel{Amount: &zero}}
 	noTax := TaxReview{State: TaxNotApplicable, AmountSatang: &zero}
 	draft := HoldoutObservation{ShopID: "shop", PageCount: 1, Pages: pages, State: DraftReady, Lines: lines, VAT: noTax, WHT: noTax}
+	t.Run("matching unbalanced lines cannot verify a draft", func(t *testing.T) {
+		badLabel, badDraft := label, draft
+		badLabel.Lines = append([]shopbrain.BookingLine(nil), lines...)
+		badLabel.Lines[1].AmountSatang--
+		badDraft.Lines = badLabel.Lines
+		var result HoldoutReport
+		if err := result.Score(badDraft, badLabel); err != nil {
+			t.Fatal(err)
+		}
+		if result.VerifiedReadyDrafts != 0 || result.Shops["shop"].LineAmounts.Matches != 1 {
+			t.Fatal("matching amounts alone should not verify an unbalanced draft")
+		}
+	})
+	t.Run("positive VAT cannot be not applicable", func(t *testing.T) {
+		amount, base := int64(70), int64(1000)
+		badLabel, badDraft := label, draft
+		badLabel.VAT = &HoldoutTaxLabel{Amount: &amount, Base: &base}
+		badDraft.VAT = TaxReview{State: TaxNotApplicable, AmountSatang: &amount, BaseSatang: &base}
+		var result HoldoutReport
+		if err := result.Score(badDraft, badLabel); err != nil {
+			t.Fatal(err)
+		}
+		if result.VerifiedReadyDrafts != 0 || result.Shops["shop"].VAT.Matches != 0 {
+			t.Fatal("positive VAT scored as not applicable")
+		}
+	})
 	var report HoldoutReport
 	if err := report.Score(draft, label); err != nil {
 		t.Fatal(err)
