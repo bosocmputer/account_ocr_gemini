@@ -170,9 +170,15 @@ func TestRecalculateReadsMissingPrintedWithholdingRateFromLegacyEvidence(t *test
 	if _, err := store.queueRecalculation(ctx, current, draft, "accountant", "", false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	_, newDraft := run()
+	latest, newDraft := run()
 	if refreshes != 1 || newDraft.PreviousID != draft.ID || newDraft.EvidenceID == oldID || newDraft.WHT.State != DraftReady || newDraft.WHT.Rate == nil || *newDraft.WHT.Rate != 3 {
 		t.Fatalf("explicit recalculation did not recover the printed rate: calls=%d evidence=%s withholding=%+v", refreshes, newDraft.EvidenceID, newDraft.WHT)
+	}
+	for _, want := range []Draft{draft, newDraft} {
+		got, err := store.historicDraft(ctx, latest, newDraft, want.Version)
+		if err != nil || got.ID != want.ID || got.EvidenceID != want.EvidenceID || (got.WHT.Rate == nil) != (want.WHT.Rate == nil) {
+			t.Fatalf("cannot open version %d with its own evidence: %v", want.Version, err)
+		}
 	}
 }
 
@@ -323,5 +329,22 @@ func TestRecalculatingGroupedDraftReusesEvidenceAndKeepsReviewHistory(t *testing
 	if next := read(""); next.Version != 4 || next.DocumentDate != "2026-11-24" || next.DateConfirmation == nil ||
 		next.DateConfirmation.Actor != "accountant" || dates[len(dates)-1] != "2026-11-24" {
 		t.Fatalf("recalculation lost a previously confirmed date: %+v (%v)", next, dates)
+	}
+}
+
+func TestDraftHistoryRejectsUnrelatedEvidence(t *testing.T) {
+	source := Source{ShopID: "a", GroupID: "bill"}
+	page := PageRef{FileID: "file", FileNumber: 1, PageNumber: 1}
+	current := Evidence{Source: source, Pages: []PageRef{page}}
+	for _, other := range []Evidence{
+		{Source: Source{ShopID: "b", GroupID: "bill"}, Pages: []PageRef{page}},
+		{Source: source, Pages: []PageRef{{FileID: "other", FileNumber: 1, PageNumber: 1}}},
+		{Source: source, Pages: []PageRef{{FileID: "file", FileNumber: 1, PageNumber: 2}}},
+		{Source: source, Pages: []PageRef{page, page}},
+		{Source: source},
+	} {
+		if sameDraftPage(source, current, other) {
+			t.Fatalf("accepted unrelated evidence: %+v", other)
+		}
 	}
 }

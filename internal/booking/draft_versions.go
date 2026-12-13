@@ -21,6 +21,14 @@ type draftVersion struct {
 	reviewID string
 }
 
+func sameDraftPage(source Source, a, b Evidence) bool {
+	if a.Source != source || b.Source != source || len(a.Pages) != 1 || len(b.Pages) != 1 {
+		return false
+	}
+	x, y := a.Pages[0], b.Pages[0]
+	return x.FileID != "" && x.FileID == y.FileID && x.FileNumber == y.FileNumber && x.PageNumber == y.PageNumber
+}
+
 func (s *Store) draftVersions(ctx context.Context, job Job, current Draft) ([]draftVersion, error) {
 	var versions []draftVersion
 	var bases, reviewIDs []string
@@ -34,13 +42,33 @@ func (s *Store) draftVersions(ctx context.Context, job Job, current Draft) ([]dr
 		}
 	}
 	upper := current.Version + 1
+	evidenceID := job.EvidenceID
 	for id := current.ID; id != ""; {
 		base, err := s.GetDraft(ctx, job.Source.ShopID, id)
 		if err != nil {
 			return nil, err
 		}
-		if base.Source != job.Source || base.EvidenceID != job.EvidenceID || base.DocumentID != current.DocumentID || base.Version < 1 || base.Version >= upper {
+		if base.Source != job.Source || base.DocumentID != current.DocumentID || base.Version < 1 || base.Version >= upper {
 			return nil, ErrNotFound
+		}
+		// A legacy single-page read can be refreshed during recalculation.
+		// Only a predecessor may point at an earlier read of the exact same page.
+		if base.EvidenceID != evidenceID {
+			if id == current.ID || job.Grouping != nil {
+				return nil, ErrNotFound
+			}
+			newer, err := s.GetEvidence(ctx, job.Source.ShopID, evidenceID)
+			if err != nil {
+				return nil, err
+			}
+			older, err := s.GetEvidence(ctx, job.Source.ShopID, base.EvidenceID)
+			if err != nil {
+				return nil, err
+			}
+			if !sameDraftPage(job.Source, newer, older) {
+				return nil, ErrNotFound
+			}
+			evidenceID = base.EvidenceID
 		}
 		kind := "original"
 		if base.PreviousID != "" {
