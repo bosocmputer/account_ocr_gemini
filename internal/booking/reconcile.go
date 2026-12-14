@@ -362,7 +362,12 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		writeError(c, ErrRelatedActionRequired)
 		return
 	}
-	proof, err := journalProof(*req.Journal)
+	previous := job.saveFor(documentID)
+	format := branchProofPrefix
+	if previous != nil {
+		format = previous.Proof
+	}
+	proof, err := journalProofFor(*req.Journal, format)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -372,7 +377,7 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		return
 	}
 	referenceProof := journalReferenceProof(*req.Journal)
-	if previous := job.saveFor(documentID); previous != nil {
+	if previous != nil {
 		if !previous.matchesProof(proof, referenceProof) || previous.DraftVersion != draft.Version {
 			writeError(c, ErrSaveLocked)
 			return
@@ -487,7 +492,7 @@ func (h Handlers) checkLedgerSave(ctx context.Context, job Job, attempt SaveAtte
 		return attempt, false, err
 	}
 	ledger := journals[0]
-	proof, err := journalProof(ledger)
+	proof, err := journalProofFor(ledger, attempt.Proof)
 	reason := "save_confirmed"
 	if len(journals) != 1 || err != nil || !attempt.matchesProof(proof, journalReferenceProof(ledger)) || !identifier.MatchString(ledger.ID) ||
 		(journalID != "" && ledger.ID != journalID) ||

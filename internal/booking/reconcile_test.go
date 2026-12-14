@@ -458,3 +458,38 @@ func TestPendingSaveReservesTheLedgerNumberAcrossJobsInSameShop(t *testing.T) {
 		t.Fatalf("number leaked across shops: %v", err)
 	}
 }
+
+func TestJournalProofChecksBranchAndCanReopenOldReservations(t *testing.T) {
+	row := LedgerJournal{DocNo: "PV1", BookCode: "PV", DocDate: time.Now(), PartyType: 1,
+		Creditor: LedgerParty{Code: "C", CustomerType: 2, BranchNumber: "00001"},
+		WHT:      []LedgerWHT{{BranchCode: "00001", Organization: 1}}}
+	current, err := journalProof(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := journalProofFor(row, "unprefixed")
+	if err != nil || current == legacy {
+		t.Fatal("missing proof version")
+	}
+	check := func(wantMatch bool) {
+		t.Helper()
+		got, e := journalProofFor(row, current)
+		if e != nil || (got == current) != wantMatch {
+			t.Fatalf("unexpected branch comparison: %v", e)
+		}
+		old, e := journalProofFor(row, legacy)
+		if e != nil || old != legacy {
+			t.Fatal("legacy reservation changed")
+		}
+	}
+	check(true)
+	row.Creditor.BranchNumber = "00002"
+	check(false)
+	row.Creditor.BranchNumber = "00001"
+	row.WHT[0].BranchCode = "00002"
+	check(false)
+	row.WHT[0].BranchCode = ""
+	check(false)
+	row.WHT[0].BranchCode = "00001"
+	check(true)
+}

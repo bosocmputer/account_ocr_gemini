@@ -38,7 +38,9 @@ type LedgerJournal struct {
 }
 
 type LedgerParty struct {
-	Code string `bson:"code" json:"code"`
+	CustomerType int    `bson:"customertype" json:"customertype,omitempty"`
+	BranchNumber string `bson:"branchnumber" json:"branchnumber,omitempty"`
+	Code         string `bson:"code" json:"code"`
 }
 
 type LedgerLine struct {
@@ -48,22 +50,25 @@ type LedgerLine struct {
 }
 
 type LedgerVAT struct {
-	Number     string    `bson:"vatdocno" json:"vatdocno"`
-	Date       time.Time `bson:"vatdate" json:"vatdate"`
-	Type       int       `bson:"vattype" json:"vattype"`
-	Mode       int       `bson:"vatmode" json:"vatmode"`
-	Period     int       `bson:"vatperiod" json:"vatperiod"`
-	Year       int       `bson:"vatyear" json:"vatyear"`
-	Base       float64   `bson:"vatbase" json:"vatbase"`
-	Rate       float64   `bson:"vatrate" json:"vatrate"`
-	Amount     float64   `bson:"vatamount" json:"vatamount"`
-	Exempt     float64   `bson:"exceptvat" json:"exceptvat"`
-	TaxID      string    `bson:"custtaxid" json:"custtaxid"`
-	BranchCode string    `bson:"branchcode" json:"branchcode"`
-	Submitted  bool      `bson:"vatsubmit" json:"vatsubmit"`
+	Organization int       `bson:"organization" json:"organization,omitempty"`
+	Number       string    `bson:"vatdocno" json:"vatdocno"`
+	Date         time.Time `bson:"vatdate" json:"vatdate"`
+	Type         int       `bson:"vattype" json:"vattype"`
+	Mode         int       `bson:"vatmode" json:"vatmode"`
+	Period       int       `bson:"vatperiod" json:"vatperiod"`
+	Year         int       `bson:"vatyear" json:"vatyear"`
+	Base         float64   `bson:"vatbase" json:"vatbase"`
+	Rate         float64   `bson:"vatrate" json:"vatrate"`
+	Amount       float64   `bson:"vatamount" json:"vatamount"`
+	Exempt       float64   `bson:"exceptvat" json:"exceptvat"`
+	TaxID        string    `bson:"custtaxid" json:"custtaxid"`
+	BranchCode   string    `bson:"branchcode" json:"branchcode"`
+	Submitted    bool      `bson:"vatsubmit" json:"vatsubmit"`
 }
 
 type LedgerWHT struct {
+	BranchCode    string          `bson:"branchcode" json:"branchcode,omitempty"`
+	Organization  int             `bson:"organization" json:"organization,omitempty"`
 	Number        string          `bson:"taxdocno" json:"taxdocno"`
 	Date          time.Time       `bson:"taxdate" json:"taxdate"`
 	Type          int             `bson:"taxtype" json:"taxtype"`
@@ -97,6 +102,8 @@ func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) (
 		"docno": 1, "documentref": 1, "docdate": 1, "bookcode": 1, "branchcode": 1, "docformat": 1,
 		"exdocrefno": 1, "exdocrefdate": 1,
 		"debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
+		"debtor.customertype": 1, "debtor.branchnumber": 1, "creditor.customertype": 1, "creditor.branchnumber": 1,
+		"vats.organization": 1, "taxes.organization": 1, "taxes.branchcode": 1,
 		"journaldetail.accountcode": 1, "journaldetail.debitamount": 1, "journaldetail.creditamount": 1,
 		"vats.vatdocno": 1, "vats.vatdate": 1, "vats.vattype": 1, "vats.vatmode": 1, "vats.vatperiod": 1,
 		"vats.vatyear": 1, "vats.vatbase": 1, "vats.vatrate": 1, "vats.vatamount": 1, "vats.exceptvat": 1,
@@ -199,7 +206,15 @@ func ledgerDay(at time.Time) time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }
 
+const branchProofPrefix = "v2:"
+
 func journalProof(journal LedgerJournal) (string, error) {
+	return journalProofFor(journal, branchProofPrefix)
+}
+
+// Select the format from the stored reservation, never from the returned ledger data.
+// Unprefixed reservations predate counterparty branches.
+func journalProofFor(journal LedgerJournal, stored string) (string, error) {
 	if journal.DocNo == "" || len(journal.DocNo) > 128 || strings.TrimSpace(journal.DocNo) != journal.DocNo ||
 		journal.DocDate.IsZero() || strings.TrimSpace(journal.BookCode) == "" {
 		return "", ErrInput
@@ -211,6 +226,17 @@ func journalProof(journal LedgerJournal) (string, error) {
 	journal.Lines = slices.Clone(journal.Lines)
 	journal.VAT = slices.Clone(journal.VAT)
 	journal.WHT = slices.Clone(journal.WHT)
+	withBranches := strings.HasPrefix(stored, branchProofPrefix)
+	if !withBranches {
+		journal.Debtor = LedgerParty{Code: journal.Debtor.Code}
+		journal.Creditor = LedgerParty{Code: journal.Creditor.Code}
+		for i := range journal.VAT {
+			journal.VAT[i].Organization = 0
+		}
+		for i := range journal.WHT {
+			journal.WHT[i].Organization, journal.WHT[i].BranchCode = 0, ""
+		}
+	}
 	for i := range journal.VAT {
 		journal.VAT[i].Date = ledgerDay(journal.VAT[i].Date)
 	}
@@ -245,6 +271,9 @@ func journalProof(journal LedgerJournal) (string, error) {
 	content, err := json.Marshal(journal)
 	if err != nil {
 		return "", ErrInput
+	}
+	if withBranches {
+		return branchProofPrefix + evidenceKey("ledger-v2", string(content)), nil
 	}
 	return evidenceKey("ledger-v1", string(content)), nil
 }
