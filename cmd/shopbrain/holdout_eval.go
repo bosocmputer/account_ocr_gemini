@@ -132,7 +132,7 @@ func runBookingEvaluation(path, capturePath string, pageLimit, proposalLimit int
 		if err != nil || masterErrors != 0 || master.Shop.ShopID != shop.ID {
 			return fmt.Errorf("shop %d: master data unavailable or incomplete", shopIndex+1)
 		}
-		journals, groups, journalErrors, err := shopbrain.LoadJournals(ctx, shop.ID)
+		journals, groups, journalErrors, err := shopbrain.LoadHoldoutJournals(ctx, shop.ID)
 		if err != nil || journalErrors != 0 {
 			return fmt.Errorf("shop %d: journal snapshot unavailable or incomplete", shopIndex+1)
 		}

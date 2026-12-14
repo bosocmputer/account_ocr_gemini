@@ -138,3 +138,51 @@ func TestBookingHoldoutTracksEveryInvoiceInAnAmbiguousGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestBookingHoldoutExcludesReuploadedVouchersByOriginalReference(t *testing.T) {
+	cutoff := time.Date(2026, 11, 1, 0, 0, 0, 0, holdoutBangkok)
+	date := cutoff.AddDate(0, 0, -1)
+	groups := map[string]ImageGroup{}
+	var rows []Journal
+	add := func(id, number, taxID string, original, saved time.Time, sale bool) {
+		party := bson.M{"code": "P", "taxid": taxID}
+		doc := bson.M{"guidfixed": id, "documentref": id, "createdat": saved, "exdocrefno": number, "exdocrefdate": original, "debtaccounttype": 1, "creditor": party}
+		if sale {
+			delete(doc, "creditor")
+			doc["debtor"] = party
+			doc["debtaccounttype"] = 0
+		}
+		raw, err := bson.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var j Journal
+		if err := bson.Unmarshal(raw, &j); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, j)
+		groups[id] = ImageGroup{ImageReferences: []rawImageRef{{DocumentImageGUID: id, ImageURI: "https://store.invalid/" + id + ".png"}}}
+	}
+	const taxID = "0105500000001"
+	add("early", " pv-๐๑ ", taxID, date, date, false)
+	add("other-party", "PV-01", "0105500000002", date, date, false)
+	add("other-day", "PV-01", taxID, date.AddDate(0, 0, -1), date, false)
+	add("sale", "PV-01", taxID, date, date, true)
+	add("no-date", "PV-01", taxID, time.Time{}, date, false)
+	add("placeholder", "PV-01", "0000000000000", date, date, false)
+	add("late", "PV-01", taxID, date.Add(time.Hour*20), cutoff, false)
+	add("copy-a", "PV-02", taxID, date, cutoff, false)
+	add("copy-b", "PV-02", taxID, date, cutoff, false)
+	got := SelectBookingHoldout(rows, groups, cutoff)
+	if len(got.History) != 5 || got.Summary.HistoryInvoiceDuplicates != 1 || len(got.Documents) != 1 || got.Documents[0].GuidFixed != "late" || got.Summary.DuplicateInvoiceGroups != 2 {
+		t.Fatalf("history=%d candidates=%d shared history=%d shared candidates=%d", len(got.History), len(got.Documents), got.Summary.HistoryInvoiceDuplicates, got.Summary.DuplicateInvoiceGroups)
+	}
+	for _, j := range got.History {
+		if j.GuidFixed == "early" {
+			t.Fatal("original voucher leaked into history")
+		}
+	}
+	if journalProj["exdocrefno"] != nil {
+		t.Fatal("live journal projection includes evaluation-only data")
+	}
+}

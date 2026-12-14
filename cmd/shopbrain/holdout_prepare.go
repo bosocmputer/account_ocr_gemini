@@ -140,7 +140,7 @@ func prepareBookingHoldout(out string, ids []string, cutoff time.Time, pages, pe
 func prepareReviewShop(ctx context.Context, out string, catalog *booking.Catalog, fetcher *booking.BlobFetcher, shopID string, cutoff time.Time, order, limit, perShop, checks int, kind string, allowedGroups map[string]struct{}) (evaluationShop, holdoutPreparation, error) {
 	sample := evaluationShop{ID: shopID, Cutoff: cutoff.Format(time.DateOnly)}
 	report := holdoutPreparation{Shop: order, AdjustmentHints: map[string]int{}, Adjustments: map[string]int{}, Coverage: map[string]int{}, Skipped: map[string]int{}}
-	journals, groups, decodeErrors, err := shopbrain.LoadJournals(ctx, shopID)
+	journals, groups, decodeErrors, err := shopbrain.LoadHoldoutJournals(ctx, shopID)
 	if err != nil || decodeErrors != 0 {
 		return sample, report, fmt.Errorf("shop %d: could not read complete journal and document metadata", order)
 	}

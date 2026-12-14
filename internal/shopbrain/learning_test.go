@@ -44,7 +44,7 @@ func TestLearningUsesVerifiedJournalVersionsOnly(t *testing.T) {
 	var loads int
 	svc.Load = func(ctx context.Context, shopID string) (*Brain, error) {
 		loads++
-		rows, decodeErrors, err := readCanonicalJournals(ctx, ledger, shopID, lookup)
+		rows, decodeErrors, err := readCanonicalJournals(ctx, ledger, shopID, lookup, journalProj)
 		if err != nil {
 			return nil, err
 		}

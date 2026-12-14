@@ -94,24 +94,25 @@ type rawTax struct {
 
 // Journal is one saved GL entry, reduced to what the brain learns from.
 type Journal struct {
-	GuidFixed          string      `bson:"guidfixed"`
-	DocNo              string      `bson:"docno"`
-	DocDate            time.Time   `bson:"docdate"`
-	OriginalDate       time.Time   `bson:"exdocrefdate"`
-	DocumentRef        string      `bson:"documentref"`
-	BatchID            string      `bson:"batchid"`
-	DocFormat          string      `bson:"docformat"`
-	BookCode           string      `bson:"bookcode"`
-	BranchCode         string      `bson:"branchcode"`
-	AccountDescription string      `bson:"accountdescription"`
-	DebtAccountType    int         `bson:"debtaccounttype"`
-	Creditor           *rawParty   `bson:"creditor"`
-	Debtor             *rawParty   `bson:"debtor"`
-	Details            []rawDetail `bson:"journaldetail"`
-	Vats               []rawVat    `bson:"vats"`
-	Taxes              []rawTax    `bson:"taxes"`
-	CreatedAt          time.Time   `bson:"createdat"`
-	UpdatedAt          time.Time   `bson:"updatedat"`
+	GuidFixed          string        `bson:"guidfixed"`
+	DocNo              string        `bson:"docno"`
+	DocDate            time.Time     `bson:"docdate"`
+	OriginalDate       time.Time     `bson:"exdocrefdate"`
+	OriginalNumber     bson.RawValue `bson:"exdocrefno,omitempty" json:"-"`
+	DocumentRef        string        `bson:"documentref"`
+	BatchID            string        `bson:"batchid"`
+	DocFormat          string        `bson:"docformat"`
+	BookCode           string        `bson:"bookcode"`
+	BranchCode         string        `bson:"branchcode"`
+	AccountDescription string        `bson:"accountdescription"`
+	DebtAccountType    int           `bson:"debtaccounttype"`
+	Creditor           *rawParty     `bson:"creditor"`
+	Debtor             *rawParty     `bson:"debtor"`
+	Details            []rawDetail   `bson:"journaldetail"`
+	Vats               []rawVat      `bson:"vats"`
+	Taxes              []rawTax      `bson:"taxes"`
+	CreatedAt          time.Time     `bson:"createdat"`
+	UpdatedAt          time.Time     `bson:"updatedat"`
 }
 
 type rawImageRef struct {

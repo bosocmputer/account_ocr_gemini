@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/bosocmputer/account_ocr_gemini/configs"
 	"github.com/bosocmputer/account_ocr_gemini/internal/storage"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
@@ -75,11 +77,23 @@ func LoadJournals(ctx context.Context, shopID string) ([]Journal, map[string]Ima
 	return loadJournals(ctx, shopID, nil)
 }
 
+// LoadHoldoutJournals includes the printed reference for duplicate screening
+// only. Live recommendations do not need to load these numbers.
+func LoadHoldoutJournals(ctx context.Context, shopID string) ([]Journal, map[string]ImageGroup, int, error) {
+	projection := maps.Clone(journalProj)
+	projection["exdocrefno"] = 1
+	return loadProjectedJournals(ctx, shopID, nil, projection)
+}
+
 func loadJournals(ctx context.Context, shopID string, read JournalApprovals) ([]Journal, map[string]ImageGroup, int, error) {
+	return loadProjectedJournals(ctx, shopID, read, journalProj)
+}
+
+func loadProjectedJournals(ctx context.Context, shopID string, read JournalApprovals, projection bson.M) ([]Journal, map[string]ImageGroup, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	journals, errs, err := readCanonicalJournals(ctx, storage.GetMongoDB().Collection(storage.JournalsCollectionName), shopID, read)
+	journals, errs, err := readCanonicalJournals(ctx, storage.GetMongoDB().Collection(storage.JournalsCollectionName), shopID, read, projection)
 	if err != nil {
 		return nil, nil, errs, err
 	}
@@ -101,9 +115,9 @@ func loadJournals(ctx context.Context, shopID string, read JournalApprovals) ([]
 	return journals, byGuid, errs, nil
 }
 
-func readCanonicalJournals(ctx context.Context, ledger *mongo.Collection, shopID string, read JournalApprovals) ([]Journal, int, error) {
+func readCanonicalJournals(ctx context.Context, ledger *mongo.Collection, shopID string, read JournalApprovals, projection bson.M) ([]Journal, int, error) {
 	var journals []Journal
-	errs, err := findAllIn(ctx, ledger, shopFilter(shopID), journalProj, &journals)
+	errs, err := findAllIn(ctx, ledger, shopFilter(shopID), projection, &journals)
 	if err != nil {
 		return nil, errs, err
 	}

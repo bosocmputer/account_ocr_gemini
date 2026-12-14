@@ -201,17 +201,14 @@ var holdoutBangkok = time.FixedZone("ICT", 7*60*60)
 func holdoutInvoiceKeys(journal Journal) map[holdoutInvoiceKey]struct{} {
 	party := counterparty(journal)
 	direction := billKindForParty(party.Kind)
-	if direction == "" || len(journal.Vats) == 0 {
+	if direction == "" || party.TaxID == "" {
 		return nil
 	}
-	keys := make(map[holdoutInvoiceKey]struct{}, len(journal.Vats))
-	for _, vat := range journal.Vats {
-		taxID := validTaxID(vat.CustTaxID)
-		date, hasDate := vat.VatDate.TimeOK()
-		if taxID == "" || (party.TaxID != "" && party.TaxID != taxID) || !hasDate || date.IsZero() {
-			continue
+	var keys map[holdoutInvoiceKey]struct{}
+	add := func(printedNumber string, date time.Time) {
+		if date.IsZero() || date.Year() < 1900 || date.Year() > 2199 {
+			return
 		}
-		printedNumber, _ := vat.VatDocNo.StringValueOK()
 		number := strings.Map(func(r rune) rune {
 			if r >= '๐' && r <= '๙' {
 				return '0' + r - '๐'
@@ -219,9 +216,26 @@ func holdoutInvoiceKeys(journal Journal) map[holdoutInvoiceKey]struct{} {
 			return r
 		}, strings.ToUpper(strings.TrimSpace(printedNumber)))
 		if strings.Trim(number, " -–—0") == "" {
+			return
+		}
+		if keys == nil {
+			keys = make(map[holdoutInvoiceKey]struct{}, len(journal.Vats)+1)
+		}
+		keys[holdoutInvoiceKey{direction, party.TaxID, date.In(holdoutBangkok).Format(time.DateOnly), number}] = struct{}{}
+	}
+	// The same voucher can be uploaded again under a different file ID.
+	// Use the original document identity, never a generated journal number.
+	if number, ok := journal.OriginalNumber.StringValueOK(); ok {
+		add(number, journal.OriginalDate)
+	}
+	for _, vat := range journal.Vats {
+		if validTaxID(vat.CustTaxID) != party.TaxID {
 			continue
 		}
-		keys[holdoutInvoiceKey{direction, taxID, date.In(holdoutBangkok).Format(time.DateOnly), number}] = struct{}{}
+		date, hasDate := vat.VatDate.TimeOK()
+		if number, ok := vat.VatDocNo.StringValueOK(); ok && hasDate {
+			add(number, date)
+		}
 	}
 	return keys
 }

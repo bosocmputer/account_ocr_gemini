@@ -170,7 +170,7 @@ func runHoldout(ids []string, cutoff time.Time) error {
 		if id == "" {
 			return fmt.Errorf("shop %d: missing shop ID", i+1)
 		}
-		journals, groups, decodeErrors, err := shopbrain.LoadJournals(context.Background(), id)
+		journals, groups, decodeErrors, err := shopbrain.LoadHoldoutJournals(context.Background(), id)
 		if err != nil {
 			return fmt.Errorf("shop %d: holdout ledger read failed (%T)", i+1, err)
 		}
