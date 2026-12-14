@@ -322,3 +322,29 @@ func hasBookingAccount(lines []BookingLine, code string, satang int64) bool {
 	}
 	return false
 }
+
+func TestBookingHistoryUsesWithholdingDetailsWhenHeaderIsZero(t *testing.T) {
+	m, _, images := fixture()
+	j := purchase("september", 30, creditor("C1", "0105500000001"), "53061", 30000)
+	j.DocumentRef, j.DocFormat, j.Vats = "september-source", "", nil
+	j.DocDate = time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	j.OriginalDate = time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC)
+	j.Details = []rawDetail{{AccountCode: "53061", Debit: 30000}, {AccountCode: "21720", Credit: 1500}, {AccountCode: "11110", Credit: 28500}}
+	j.Taxes = []rawTax{{TaxType: 1, Details: []rawTaxDetail{{TaxBase: 10000, TaxRate: 5, TaxAmount: 500}, {TaxBase: 20000, TaxRate: 5, TaxAmount: 1000}}}}
+	bill := bookingBillFixture()
+	bill.Date, bill.GroupID, bill.DocumentType = "2026-10-31", "october-source", "ใบสำคัญจ่าย"
+	wht := int64(100000)
+	bill.TotalSatang, bill.VATSatang, bill.WHTSatang = 2000000, nil, &wht
+	for _, header := range []float64{0, 1500} {
+		j.Taxes[0].TaxAmount = header
+		b := Build(m, []Journal{j}, images, 0, mechanicsOptions(day(10)))
+		got := b.AdviseBooking(bill, nil)
+		if got.Source != BookingHistory || len(got.Refs) != 1 || got.Refs[0].ID != j.GuidFixed || !hasBookingAccount(got.Lines, "53061", 2000000) || !hasBookingAccount(got.Lines, "21720", 100000) || !hasBookingAccount(got.Lines, "11110", 1900000) {
+			t.Fatalf("header %v: did not apply current bill amounts to prior accounts: %+v", header, got)
+		}
+		ref := b.refJournal(b.entries[0])
+		if len(ref.Taxes) != 1 || ref.Taxes[0].TaxAmount != 1500 {
+			t.Fatalf("missing or doubled reference tax: %+v", ref.Taxes)
+		}
+	}
+}

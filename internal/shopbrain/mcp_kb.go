@@ -37,6 +37,26 @@ func satang(v float64) int64 {
 	return int64(math.Round(f))
 }
 
+// Some image journals store withholding only in taxes.details. Use the
+// posted amounts, never infer them from a rate or add the header twice.
+func (t rawTax) withholdingSatang() int64 {
+	if t.TaxAmount != 0 {
+		return satang(t.TaxAmount)
+	}
+	var total int64
+	for _, line := range t.Details {
+		if math.IsNaN(line.TaxAmount) || math.IsInf(line.TaxAmount, 0) {
+			return 0
+		}
+		amount := satang(line.TaxAmount)
+		if amount < 0 || amount > math.MaxInt64-total {
+			return 0
+		}
+		total += amount
+	}
+	return total
+}
+
 func baht(s int64) float64 { return float64(s) / 100 }
 
 // money formats an amount as 1,234.56.
@@ -184,10 +204,11 @@ func (b *Brain) refJournal(e entry) RefJournal {
 			VatAmount: round2(v.VatAmount), ExceptVat: round2(v.ExceptVat), TaxID: v.CustTaxID, Name: v.CustName})
 	}
 	for _, t := range e.j.Taxes {
-		if satang(t.TaxAmount) == 0 {
+		amount := t.withholdingSatang()
+		if amount == 0 {
 			continue
 		}
-		rt := RefTax{TaxType: t.TaxType, ConditionTaxType: t.ConditionTaxType, TaxID: t.CustTaxID, TaxAmount: round2(t.TaxAmount)}
+		rt := RefTax{TaxType: t.TaxType, ConditionTaxType: t.ConditionTaxType, TaxID: t.CustTaxID, TaxAmount: baht(amount)}
 		for _, d := range t.Details {
 			rt.Lines = append(rt.Lines, RefTaxLine{TaxBase: round2(d.TaxBase), TaxRate: d.TaxRate, TaxAmount: round2(d.TaxAmount), Description: d.Description})
 		}
@@ -576,7 +597,7 @@ func (b *Brain) taxLines(key string) (vatLine, whtLine string) {
 			va = satang(e.j.Vats[0].VatAmount)
 		}
 		if len(e.j.Taxes) > 0 {
-			wa = satang(e.j.Taxes[0].TaxAmount)
+			wa = e.j.Taxes[0].withholdingSatang()
 		}
 		for _, l := range e.lines {
 			a := satang(l.amount)

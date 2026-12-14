@@ -475,7 +475,7 @@ func historyTaxAccount(e entry, tax string) string {
 		}
 	} else {
 		for _, row := range e.j.Taxes {
-			amount += satang(row.TaxAmount)
+			amount += row.withholdingSatang()
 		}
 	}
 	if amount <= 0 {
