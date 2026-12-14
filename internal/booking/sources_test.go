@@ -38,6 +38,30 @@ func TestCatalogResolvesGroupsAndProtectsSourceVersion(t *testing.T) {
 		t.Fatalf("source pages are out of order: %+v, %v", manifest, err)
 	}
 
+	checkLink := func(want bool) {
+		t.Helper()
+		linked, err := catalog.JournalLinked(ctx, source, "j1", "JV1")
+		if err != nil || linked != want {
+			t.Fatalf("journal reverse link = %t, want %t: %v", linked, want, err)
+		}
+	}
+	checkLink(false)
+	refs := bson.A{
+		bson.M{"module": "GL", "guidfixed": "other", "docno": "JV1"},
+		bson.M{"module": "GL", "guidfixed": "j1", "docno": "other"},
+		bson.M{"module": "other", "guidfixed": "j1", "docno": "JV1"},
+	}
+	setRefs := func() {
+		t.Helper()
+		if _, err := groups.UpdateOne(ctx, bson.M{"guidfixed": "good"}, bson.M{"$set": bson.M{"references": refs}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRefs()
+	checkLink(false)
+	refs = append(refs, bson.M{"module": "GL", "guidfixed": "j1", "docno": "JV1"})
+	setRefs()
+	checkLink(true)
 	rewrite := func(ctx context.Context, uri string, order int) {
 		t.Helper()
 		_, err := groups.UpdateOne(ctx, bson.M{"shopid": "shop-a", "guidfixed": "good"}, bson.M{
@@ -51,7 +75,9 @@ func TestCatalogResolvesGroupsAndProtectsSourceVersion(t *testing.T) {
 	if _, err := catalog.Get(ctx, source); err != nil {
 		t.Fatalf("short-lived authorization changed the source version: %v", err)
 	}
+	checkLink(true)
 	rewrite(ctx, first+"?sig=renewed&versionid=new", 1)
+	checkLink(false)
 	if _, err := catalog.Get(ctx, source); !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("blob version changed but old source was accepted: %v", err)
 	}

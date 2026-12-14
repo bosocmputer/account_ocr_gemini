@@ -123,7 +123,8 @@ func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.
 	}
 	reads, invalidations := 0, 0
 	var visibleJournal *LedgerJournal
-	h := Handlers{Store: NewStore(s.jobs.Database()), Ledger: func(_ context.Context, shop, number string) ([]LedgerJournal, error) {
+	linked := false
+	h := Handlers{Store: NewStore(s.jobs.Database()), JournalLinked: func(context.Context, Source, string, string) (bool, error) { return linked, nil }, Ledger: func(_ context.Context, shop, number string) ([]LedgerJournal, error) {
 		reads++
 		if shop != "shop-a" || number != ledgerRow.DocNo {
 			t.Fatalf("read the wrong ledger scope: %s %s", shop, number)
@@ -183,6 +184,11 @@ func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.
 	if err := h.reconcileDueSaves(ctx, now.Add(4*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	stillPending, err = s.Get(ctx, "shop-a", job.ID)
+	if err != nil || stillPending.saveFor(attempt.DocumentID).State != SaveAwaiting || invalidations != 0 {
+		t.Fatal("GL became visible before the reverse image link")
+	}
+	linked = true
 	if err := h.reconcileDueSaves(ctx, now.Add(5*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +198,7 @@ func TestBackgroundReconciliationConfirmsPostedJournalWithoutBrowser(t *testing.
 	}
 	got := result.saveFor(attempt.DocumentID)
 	last := result.Events[len(result.Events)-1]
-	if got == nil || got.State != SaveConfirmed || got.JournalID != ledgerRow.ID || got.Actor != attempt.Actor || reads != 5 || invalidations != 1 || last.Reason != "save_confirmed" || last.Actor != "ระบบ" {
+	if got == nil || got.State != SaveConfirmed || got.JournalID != ledgerRow.ID || got.Actor != attempt.Actor || reads != 6 || invalidations != 1 || last.Reason != "save_confirmed" || last.Actor != "ระบบ" {
 		t.Fatalf("background verification did not preserve the reservation and audit trail: %+v, %+v, reads %d, invalidations %d", got, last, reads, invalidations)
 	}
 }
@@ -217,6 +223,7 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	}
 	ledger := s.jobs.Database().Collection("fixture_canonical_journals")
 	refreshes := 0
+	linked := false
 	newRouter := func(disablePosting bool) *gin.Engine {
 		router := gin.New()
 		Handlers{
@@ -237,6 +244,9 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 				return nil, nil
 			},
 			Ledger: NewJournalReader(ledger).FindByNumber,
+			JournalLinked: func(_ context.Context, source Source, id, no string) (bool, error) {
+				return linked && source == job.Source && id == "fixed-guid" && no != "", nil
+			},
 			OnLedgerConfirmed: func(shop string) {
 				if shop != "shop-a" {
 					t.Errorf("invalidated another shop: %s", shop)
@@ -397,6 +407,13 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"exdocrefdate": at.Add(time.Hour)}}); err != nil {
 		t.Fatal(err)
 	}
+	if unlinked := requestBooking(router, "POST", path+"/actions", returning.actor, reconcile); unlinked.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatal("missing image link allowed confirmation")
+	}
+	if marks, err := s.JournalApprovals(ctx, "shop-a"); err != nil || marks[key].JournalID != "" {
+		t.Fatal("unlinked entry available for learning")
+	}
+	linked = true
 	final := requestBooking(router, "POST", path+"/actions", returning.actor, passive)
 	var confirmed SaveAttempt
 	if err := json.Unmarshal(final.Body.Bytes(), &confirmed); final.Code != http.StatusOK || err != nil ||

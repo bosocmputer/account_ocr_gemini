@@ -494,10 +494,20 @@ func (h Handlers) checkLedgerSave(ctx context.Context, job Job, attempt SaveAtte
 	ledger := journals[0]
 	proof, err := journalProofFor(ledger, attempt.Proof)
 	reason := "save_confirmed"
-	if len(journals) != 1 || err != nil || !attempt.matchesProof(proof, journalReferenceProof(ledger)) || !identifier.MatchString(ledger.ID) ||
-		(journalID != "" && ledger.ID != journalID) ||
-		attempt.StartedAt.IsZero() || ledger.CreatedAt.IsZero() ||
-		ledger.CreatedAt.Before(attempt.StartedAt.Truncate(time.Millisecond)) {
+	matches := len(journals) == 1 && err == nil && attempt.matchesProof(proof, journalReferenceProof(ledger)) &&
+		identifier.MatchString(ledger.ID) && (journalID == "" || ledger.ID == journalID) &&
+		!attempt.StartedAt.IsZero() && !ledger.CreatedAt.IsZero() &&
+		!ledger.CreatedAt.Before(attempt.StartedAt.Truncate(time.Millisecond))
+	// The main API writes the GL entry before linking its image group.
+	// Never release the learning fence while only one side is visible.
+	linked := false
+	if matches && h.JournalLinked != nil {
+		linked, err = h.JournalLinked(ctx, job.Source, ledger.ID, attempt.DocNo)
+		if err != nil {
+			return attempt, false, err
+		}
+	}
+	if !linked {
 		if !recordMismatch {
 			return attempt, true, nil
 		}

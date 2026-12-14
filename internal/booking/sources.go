@@ -162,3 +162,22 @@ func (c *Catalog) CheckReviewable(ctx context.Context, source Source) error {
 	}
 	return nil
 }
+
+// JournalLinked checks the reverse reference and the original files in one
+// read. Multiple journals may legitimately share a group of scanned pages.
+func (c *Catalog) JournalLinked(ctx context.Context, source Source, journalID, docNo string) (bool, error) {
+	var group imageGroup
+	filter := bson.M{
+		"shopid": source.ShopID, "guidfixed": source.GroupID, "deletedat": nil,
+		"references": bson.M{"$elemMatch": bson.M{"module": "GL", "guidfixed": journalID, "docno": docNo}},
+	}
+	err := c.groups.FindOne(ctx, filter, options.FindOne().SetProjection(sourceProjection)).Decode(&group)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	manifest, ok := c.manifest(source.ShopID, group)
+	return ok && manifest.Source == source, nil
+}

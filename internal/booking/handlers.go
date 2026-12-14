@@ -31,6 +31,7 @@ type Handlers struct {
 	AuthorizePosting    func(context.Context, string, string) error
 	Resolve             ResolveSources
 	CheckSourceReview   func(context.Context, Source) error
+	JournalLinked       func(context.Context, Source, string, string) (bool, error)
 	ReviewActor         func(context.Context, string) (string, error)
 	ReviewAccounts      func(context.Context, string) ([]shopbrain.Account, error)
 	Ledger              func(context.Context, string, string) ([]LedgerJournal, error)
