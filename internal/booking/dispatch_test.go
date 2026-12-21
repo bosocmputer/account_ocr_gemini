@@ -132,3 +132,44 @@ func TestPromotingRunningReviewKeepsItsLease(t *testing.T) {
 		t.Fatalf("interactive draft did not use the same evidence: %+v, %v", foreground.Job, err)
 	}
 }
+
+func TestDispatcherRefreshesNewShopsWithoutChangingRoundRobin(t *testing.T) {
+	store, ctx := testStore(t)
+	now := time.Now()
+	submit := func(shop, group string) {
+		t.Helper()
+		if _, err := store.Submit(ctx, Source{ShopID: shop, GroupID: group, Version: fixtureVersion}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var visited []string
+	worker := NewWorker(store, testProcessor{
+		read: func(_ context.Context, source Source) (string, error) {
+			visited = append(visited, source.ShopID)
+			return "evidence", nil
+		},
+	})
+	worker.now = func() time.Time { return now }
+	pass := stageDispatcher{worker: worker, stage: StageEvidence, lane: backgroundLane}
+	run := func(wantShop string) {
+		t.Helper()
+		if ran, err := pass.run(ctx); err != nil || !ran {
+			t.Fatalf("expected to dispatch a job from %s, ran=%v err=%v", wantShop, ran, err)
+		}
+		if got := visited[len(visited)-1]; got != wantShop {
+			t.Fatalf("dispatched %s, want %s", got, wantShop)
+		}
+	}
+
+	submit("shop-a", "a-first")
+	submit("shop-a", "a-second")
+	submit("shop-a", "a-third")
+	run("shop-a")
+	submit("shop-b", "b-first")
+	run("shop-a") // Reuse the nonempty snapshot before its refresh deadline.
+	now = now.Add(dueShopRefreshInterval)
+	run("shop-b") // Discover the new shop, then rotate past the last served shop.
+	run("shop-a")
+	submit("shop-c", "c-first")
+	run("shop-c") // Both cached shops drained, so refresh without waiting for the deadline.
+}

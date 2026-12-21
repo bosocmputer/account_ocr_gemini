@@ -152,9 +152,13 @@ func (s *Store) claim(ctx context.Context, shopID string, stage Stage, lane queu
 	due := dueJobs(now, stage, lane)
 	due["shopid"] = shopID
 	sort := bson.D{{Key: "created_at", Value: 1}, {Key: "job_id", Value: 1}}
+	// The worker only needs the selected job's full payload after the lease is claimed.
+	candidate := options.FindOne().SetSort(sort).SetProjection(bson.M{
+		"_id": 0, "job_id": 1, "revision": 1, "stage": 1, "status": 1, "attempt": 1, "next_attempt_at": 1,
+	})
 	for range 8 {
 		var job Job
-		if err := s.jobs.FindOne(ctx, due, options.FindOne().SetSort(sort)).Decode(&job); err != nil {
+		if err := s.jobs.FindOne(ctx, due, candidate).Decode(&job); err != nil {
 			return Lease{}, mapNotFound(err)
 		}
 		event := Event{

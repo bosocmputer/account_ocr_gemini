@@ -28,30 +28,44 @@ func (lane queueLane) filter(query bson.M) {
 	}
 }
 
+// Refresh frequently during a busy queue without scanning all due jobs for each page.
+const dueShopRefreshInterval = 500 * time.Millisecond
+
 type stageDispatcher struct {
-	worker   *Worker
-	stage    Stage
-	lane     queueLane
-	lastShop string
+	worker    *Worker
+	stage     Stage
+	lane      queueLane
+	lastShop  string
+	shops     []string
+	refreshAt time.Time
 }
 
 func (d *stageDispatcher) run(ctx context.Context) (bool, error) {
+	if len(d.shops) > 0 && d.worker.now().Before(d.refreshAt) {
+		if ran, err := d.runInShops(ctx, d.shops); ran || err != nil {
+			return ran, err
+		}
+		// A drained snapshot must not put a newly active shop through the idle wait.
+	}
+	now := d.worker.now()
 	query, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	results, err := d.worker.store.jobs.Distinct(query, "shopid", dueJobs(d.worker.now(), d.stage, d.lane))
+	results, err := d.worker.store.jobs.Distinct(query, "shopid", dueJobs(now, d.stage, d.lane))
+	cancel()
 	if err != nil {
 		return false, err
 	}
-	shops := make([]string, 0, len(results))
+	d.shops = d.shops[:0]
 	for _, result := range results {
 		if shop, ok := result.(string); ok {
-			shops = append(shops, shop)
+			d.shops = append(d.shops, shop)
 		}
 	}
-	if len(shops) == 0 {
-		return false, nil
-	}
-	slices.Sort(shops)
+	slices.Sort(d.shops)
+	d.refreshAt = now.Add(dueShopRefreshInterval)
+	return d.runInShops(ctx, d.shops)
+}
+
+func (d *stageDispatcher) runInShops(ctx context.Context, shops []string) (bool, error) {
 	start, found := slices.BinarySearch(shops, d.lastShop)
 	if found {
 		start++
