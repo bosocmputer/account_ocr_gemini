@@ -265,11 +265,12 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	}
 	path := prefix + "/documents/" + draft.DocumentID
 	at := time.Date(2026, 11, 26, 7, 0, 0, 0, time.UTC)
+	vatType, vatTotal := 0, 107.0
 	journal := LedgerJournal{
 		DocNo: "PV001", DocumentRef: job.Source.GroupID, DocDate: at, BookCode: "PV",
 		ExternalRef: "INV-ORIGINAL", ExternalRefDate: &at,
 		Lines: []LedgerLine{{Code: "500", Debit: 107}, {Code: "200", Credit: 107}},
-		VAT:   []LedgerVAT{{Number: "S-01", Date: at, Base: 100, Rate: 7, Amount: 7}},
+		VAT:   []LedgerVAT{{Number: "S-01", Date: at, Base: 100, Rate: 7, Amount: 7, CalcType: &vatType, TotalAmount: &vatTotal}},
 		WHT:   []LedgerWHT{{Number: "WH1", Date: at, Details: []LedgerWHTLine{{Base: 100, Rate: 3, Amount: 3}}}},
 	}
 	makeRequest := func(draftVersion int, journal LedgerJournal, acknowledged bool) string {
@@ -379,10 +380,22 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 	if err != nil || reopened.saveFor(draft.DocumentID) == nil || reopened.saveFor(draft.DocumentID).State != SaveReview || reopened.Events[len(reopened.Events)-1].Reason != "ledger_mismatch" {
 		t.Fatalf("mismatch was not checkpointed: %+v %v", reopened, err)
 	}
-	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.vatamount": 7.0}, "$unset": bson.M{"documentref": ""}}); err != nil {
+	reconcile := `{"shopid":"shop-a","action":"request_reconciliation","save_attempt_id":"` + attempt.ID + `"}`
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.vatamount": 7.0, "vats.0.totalamount": 108.0}}); err != nil {
 		t.Fatal(err)
 	}
-	reconcile := `{"shopid":"shop-a","action":"request_reconciliation","save_attempt_id":"` + attempt.ID + `"}`
+	if wrongTotal := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); wrongTotal.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("different VAT total was confirmed: %d %s", wrongTotal.Code, wrongTotal.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.totalamount": vatTotal, "vats.0.vatcalctype": 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if wrongType := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); wrongType.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("different VAT calculation type was confirmed: %d %s", wrongType.Code, wrongType.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"vats.0.vatcalctype": vatType}, "$unset": bson.M{"documentref": ""}}); err != nil {
+		t.Fatal(err)
+	}
 	if missingRef := requestBooking(router, "POST", path+"/actions", "shop-a", reconcile); missingRef.Code != http.StatusConflict || refreshes != 0 {
 		t.Fatalf("a ledger row without the reserved source was confirmed: %d %s", missingRef.Code, missingRef.Body)
 	}
@@ -509,4 +522,26 @@ func TestJournalProofChecksBranchAndCanReopenOldReservations(t *testing.T) {
 	check(false)
 	row.WHT[0].BranchCode = "00001"
 	check(true)
+}
+
+func TestJournalProofPreservesPreviousVATReservations(t *testing.T) {
+	journal := LedgerJournal{DocNo: "PV001", BookCode: "PV", DocDate: time.Now(),
+		VAT: []LedgerVAT{{Number: "INV-01", Base: 100, Rate: 7, Amount: 7}}}
+	legacy, err := journalProof(journal)
+	if err != nil || !strings.HasPrefix(legacy, branchProofPrefix) {
+		t.Fatalf("expected branch proof for an old client: %q %v", legacy, err)
+	}
+	calc, total := 0, 107.0
+	journal.VAT[0].CalcType, journal.VAT[0].TotalAmount = &calc, &total
+	if old, err := journalProofFor(journal, legacy); err != nil || old != legacy {
+		t.Fatalf("VAT fields changed the old reservation: %q %v", old, err)
+	}
+	newProof, err := journalProof(journal)
+	if err != nil || !strings.HasPrefix(newProof, vatProofPrefix) {
+		t.Fatalf("expected a versioned VAT proof: %q %v", newProof, err)
+	}
+	journal.VAT[0].CalcType = nil
+	if _, err := journalProofFor(journal, newProof); err == nil {
+		t.Fatal("missing calculation type was accepted as the explicit zero value")
+	}
 }

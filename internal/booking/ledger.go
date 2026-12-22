@@ -64,6 +64,8 @@ type LedgerVAT struct {
 	TaxID        string    `bson:"custtaxid" json:"custtaxid"`
 	BranchCode   string    `bson:"branchcode" json:"branchcode"`
 	Submitted    bool      `bson:"vatsubmit" json:"vatsubmit"`
+	CalcType     *int      `bson:"vatcalctype,omitempty" json:"vatcalctype,omitempty"`
+	TotalAmount  *float64  `bson:"totalamount,omitempty" json:"totalamount,omitempty"`
 }
 
 type LedgerWHT struct {
@@ -108,6 +110,7 @@ func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) (
 		"vats.vatdocno": 1, "vats.vatdate": 1, "vats.vattype": 1, "vats.vatmode": 1, "vats.vatperiod": 1,
 		"vats.vatyear": 1, "vats.vatbase": 1, "vats.vatrate": 1, "vats.vatamount": 1, "vats.exceptvat": 1,
 		"vats.custtaxid": 1, "vats.branchcode": 1, "vats.vatsubmit": 1,
+		"vats.vatcalctype": 1, "vats.totalamount": 1,
 		"taxes.taxdocno": 1, "taxes.taxdate": 1, "taxes.taxtype": 1, "taxes.conditiontaxtype": 1, "taxes.custtype": 1,
 		"taxes.custtaxid": 1, "taxes.taxsubmit": 1, "taxes.taxsubmitmonth": 1, "taxes.taxsubmityear": 1, "taxes.taxamount": 1,
 		"taxes.details.taxbase": 1, "taxes.details.taxrate": 1, "taxes.details.taxamount": 1,
@@ -206,9 +209,17 @@ func ledgerDay(at time.Time) time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }
 
-const branchProofPrefix = "v2:"
+const (
+	branchProofPrefix = "v2:"
+	vatProofPrefix    = "v3:"
+)
 
 func journalProof(journal LedgerJournal) (string, error) {
+	for _, vat := range journal.VAT {
+		if vat.CalcType != nil || vat.TotalAmount != nil {
+			return journalProofFor(journal, vatProofPrefix)
+		}
+	}
 	return journalProofFor(journal, branchProofPrefix)
 }
 
@@ -226,7 +237,8 @@ func journalProofFor(journal LedgerJournal, stored string) (string, error) {
 	journal.Lines = slices.Clone(journal.Lines)
 	journal.VAT = slices.Clone(journal.VAT)
 	journal.WHT = slices.Clone(journal.WHT)
-	withBranches := strings.HasPrefix(stored, branchProofPrefix)
+	withVAT := strings.HasPrefix(stored, vatProofPrefix)
+	withBranches := withVAT || strings.HasPrefix(stored, branchProofPrefix)
 	if !withBranches {
 		journal.Debtor = LedgerParty{Code: journal.Debtor.Code}
 		journal.Creditor = LedgerParty{Code: journal.Creditor.Code}
@@ -238,7 +250,13 @@ func journalProofFor(journal LedgerJournal, stored string) (string, error) {
 		}
 	}
 	for i := range journal.VAT {
-		journal.VAT[i].Date = ledgerDay(journal.VAT[i].Date)
+		vat := &journal.VAT[i]
+		vat.Date = ledgerDay(vat.Date)
+		if !withVAT {
+			vat.CalcType, vat.TotalAmount = nil, nil
+		} else if vat.CalcType == nil || vat.TotalAmount == nil || *vat.CalcType < 0 || *vat.CalcType > 2 {
+			return "", ErrInput
+		}
 	}
 	for i := range journal.WHT {
 		journal.WHT[i].Date = ledgerDay(journal.WHT[i].Date)
@@ -271,6 +289,9 @@ func journalProofFor(journal LedgerJournal, stored string) (string, error) {
 	content, err := json.Marshal(journal)
 	if err != nil {
 		return "", ErrInput
+	}
+	if withVAT {
+		return vatProofPrefix + evidenceKey("ledger-v3", string(content)), nil
 	}
 	if withBranches {
 		return branchProofPrefix + evidenceKey("ledger-v2", string(content)), nil

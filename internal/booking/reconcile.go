@@ -363,11 +363,12 @@ func (h Handlers) beginSave(c *gin.Context, req documentActionRequest) {
 		return
 	}
 	previous := job.saveFor(documentID)
-	format := branchProofPrefix
-	if previous != nil {
-		format = previous.Proof
+	var proof string
+	if previous == nil {
+		proof, err = journalProof(*req.Journal)
+	} else {
+		proof, err = journalProofFor(*req.Journal, previous.Proof)
 	}
-	proof, err := journalProofFor(*req.Journal, format)
 	if err != nil {
 		writeError(c, err)
 		return
