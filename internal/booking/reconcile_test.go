@@ -3,6 +3,7 @@ package booking
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -427,6 +428,22 @@ func TestBookingRecoversSaveAfterMissingResponse(t *testing.T) {
 		t.Fatal("unlinked entry available for learning")
 	}
 	linked = true
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"iscancel": true}}); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewJournalReader(ledger)
+	if rows, err := reader.FindByNumber(ctx, "shop-a", journal.DocNo); err != nil || len(rows) != 1 || !rows[0].Cancelled {
+		t.Fatalf("a canceled journal's number must stay occupied: %v", err)
+	}
+	if _, err := reader.FindByID(ctx, "shop-a", journal.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a canceled journal was returned as active: %v", err)
+	}
+	if canceled := requestBooking(router, "POST", path+"/actions", returning.actor, reconcile); canceled.Code != http.StatusConflict || refreshes != 0 {
+		t.Fatalf("a canceled journal was confirmed: %d %s", canceled.Code, canceled.Body)
+	}
+	if _, err := ledger.UpdateOne(ctx, bson.M{"guidfixed": journal.ID}, bson.M{"$set": bson.M{"iscancel": false}}); err != nil {
+		t.Fatal(err)
+	}
 	final := requestBooking(router, "POST", path+"/actions", returning.actor, passive)
 	var confirmed SaveAttempt
 	if err := json.Unmarshal(final.Body.Bytes(), &confirmed); final.Code != http.StatusOK || err != nil ||

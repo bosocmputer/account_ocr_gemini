@@ -19,6 +19,7 @@ import (
 // comparing a save intent with the posted record, not for writing the ledger.
 type LedgerJournal struct {
 	ID              string       `bson:"guidfixed" json:"-"`
+	Cancelled       bool         `bson:"iscancel,omitempty" json:"-"`
 	CreatedAt       time.Time    `bson:"createdat" json:"-"`
 	UpdatedAt       time.Time    `bson:"updatedat" json:"-"`
 	DocNo           string       `bson:"docno" json:"docno"`
@@ -99,8 +100,10 @@ func NewJournalReader(journals *mongo.Collection) JournalReader {
 }
 
 func (r JournalReader) FindByNumber(ctx context.Context, shopID, docNo string) ([]LedgerJournal, error) {
+	// A canceled journal can still occupy its number. Keep it visible to
+	// reservation checks and let reconciliation reject it as a posted result.
 	return r.find(ctx, bson.M{"shopid": shopID, "docno": docNo, "deletedat": nil}, bson.M{
-		"_id": 0, "guidfixed": 1, "createdat": 1, "updatedat": 1,
+		"_id": 0, "guidfixed": 1, "iscancel": 1, "createdat": 1, "updatedat": 1,
 		"docno": 1, "documentref": 1, "docdate": 1, "bookcode": 1, "branchcode": 1, "docformat": 1,
 		"exdocrefno": 1, "exdocrefdate": 1,
 		"debtaccounttype": 1, "debtor.code": 1, "creditor.code": 1,
@@ -181,7 +184,7 @@ func (r JournalReader) findActiveByID(ctx context.Context, shopID, journalID str
 		return LedgerJournal{}, err
 	}
 	r.journals = primary
-	journals, err := r.find(ctx, bson.M{"shopid": shopID, "guidfixed": journalID, "deletedat": nil}, fields)
+	journals, err := r.find(ctx, bson.M{"shopid": shopID, "guidfixed": journalID, "deletedat": nil, "iscancel": bson.M{"$ne": true}}, fields)
 	if err != nil {
 		return LedgerJournal{}, err
 	}

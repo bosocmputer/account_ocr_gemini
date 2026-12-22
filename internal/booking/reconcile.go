@@ -495,7 +495,7 @@ func (h Handlers) checkLedgerSave(ctx context.Context, job Job, attempt SaveAtte
 	ledger := journals[0]
 	proof, err := journalProofFor(ledger, attempt.Proof)
 	reason := "save_confirmed"
-	matches := len(journals) == 1 && err == nil && attempt.matchesProof(proof, journalReferenceProof(ledger)) &&
+	matches := len(journals) == 1 && !ledger.Cancelled && err == nil && attempt.matchesProof(proof, journalReferenceProof(ledger)) &&
 		identifier.MatchString(ledger.ID) && (journalID == "" || ledger.ID == journalID) &&
 		!attempt.StartedAt.IsZero() && !ledger.CreatedAt.IsZero() &&
 		!ledger.CreatedAt.Before(attempt.StartedAt.Truncate(time.Millisecond))

@@ -151,6 +151,22 @@ func TestLearningUsesVerifiedJournalVersionsOnly(t *testing.T) {
 	if got := advice(); len(got.Refs) != 1 || got.Refs[0].ID != image.GuidFixed {
 		t.Fatalf("renumbering bypassed the confirmed ledger version: %+v", got)
 	}
+
+	filter := bson.M{"guidfixed": image.GuidFixed}
+	if _, err := ledger.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"iscancel": true}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if got := advice(); got.Source != BookingNoHistory || len(got.Refs) != 0 {
+		t.Fatalf("cancellation without updatedat left a reference in the brain: %+v", got)
+	}
+	if _, err := ledger.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"iscancel": false}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if got := advice(); got.Source != BookingHistory || len(got.Refs) != 1 || got.Refs[0].ID != image.GuidFixed {
+		t.Fatalf("restoring the journal without updatedat did not restore its reference: %+v", got)
+	}
 }
 
 func TestLedgerInvalidationFencesAnOlderBrainBuild(t *testing.T) {

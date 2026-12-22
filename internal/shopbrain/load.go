@@ -71,7 +71,7 @@ func journalApprovals(ctx context.Context, shopID string, read JournalApprovals)
 	return index, nil
 }
 
-// LoadJournals reads the shop's live (not deleted) journals and its image
+// LoadJournals reads the shop's active journals and their image
 // groups with two find({shopid}) queries; the join happens in memory.
 func LoadJournals(ctx context.Context, shopID string) ([]Journal, map[string]ImageGroup, int, error) {
 	return loadJournals(ctx, shopID, nil)
@@ -115,9 +115,15 @@ func loadProjectedJournals(ctx context.Context, shopID string, read JournalAppro
 	return journals, byGuid, errs, nil
 }
 
+func activeJournalFilter(shopID string) bson.M {
+	filter := shopFilter(shopID)
+	filter["iscancel"] = bson.M{"$ne": true}
+	return filter
+}
+
 func readCanonicalJournals(ctx context.Context, ledger *mongo.Collection, shopID string, read JournalApprovals, projection bson.M) ([]Journal, int, error) {
 	var journals []Journal
-	errs, err := findAllIn(ctx, ledger, shopFilter(shopID), projection, &journals)
+	errs, err := findAllIn(ctx, ledger, activeJournalFilter(shopID), projection, &journals)
 	if err != nil {
 		return nil, errs, err
 	}
@@ -134,7 +140,7 @@ func readCanonicalJournals(ctx context.Context, ledger *mongo.Collection, shopID
 }
 
 // LoadLedgerRevision reads posting identities, source links and dates.
-// Deletions change the active set even when the ledger does not set updatedat.
+// Deletions and cancellations change the active set even without updatedat.
 func LoadLedgerRevision(ctx context.Context, shopID string, read JournalApprovals) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -151,7 +157,7 @@ func readJournalRevision(ctx context.Context, ledger *mongo.Collection, shopID s
 		CreatedAt    time.Time `bson:"createdat"`
 		UpdatedAt    time.Time `bson:"updatedat"`
 	}
-	skipped, err := findAllIn(ctx, ledger, shopFilter(shopID), proj("guidfixed", "docno", "documentref", "docdate", "exdocrefdate", "createdat", "updatedat"), &rows)
+	skipped, err := findAllIn(ctx, ledger, activeJournalFilter(shopID), proj("guidfixed", "docno", "documentref", "docdate", "exdocrefdate", "createdat", "updatedat"), &rows)
 	if err != nil {
 		return "", err
 	}
