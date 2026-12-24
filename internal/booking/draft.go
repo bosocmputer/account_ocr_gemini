@@ -63,6 +63,7 @@ type Draft struct {
 	DateConfirmation *DocumentDateConfirmation `bson:"date_confirmation,omitempty" json:"date_confirmation,omitempty"`
 	DocumentType     string                    `bson:"document_type,omitempty" json:"document_type,omitempty"`
 	CounterpartyName string                    `bson:"counterparty_name,omitempty" json:"counterparty_name,omitempty"`
+	CounterpartyTax  string                    `bson:"counterparty_tax_id,omitempty" json:"counterparty_tax_id,omitempty"`
 	Currency         string                    `bson:"currency,omitempty" json:"currency,omitempty"`
 	TotalSatang      int64                     `bson:"total_satang,omitempty" json:"total_satang,omitempty"`
 	Settlement       *SettlementReview         `bson:"settlement,omitempty" json:"settlement,omitempty"`
@@ -293,6 +294,12 @@ func (s DraftService) identify(ctx context.Context, draft *Draft, bill shopbrain
 }
 
 func (draft *Draft) nameCounterparty(bill shopbrain.BookingBill, facts billRead) {
+	switch draft.Advice.Direction {
+	case "purchase":
+		draft.CounterpartyTax = checkedTaxID(bill.SellerTaxID)
+	case "sale":
+		draft.CounterpartyTax = checkedTaxID(bill.BuyerTaxID)
+	}
 	switch {
 	case draft.Advice.Direction == "purchase" && !facts.sellerNameConflict:
 		draft.CounterpartyName = bill.SellerName

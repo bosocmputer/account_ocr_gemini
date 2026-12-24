@@ -623,6 +623,25 @@ func TestDraftUsesOnlyAnUnambiguousPrintedCounterpartyForItsDirection(t *testing
 	}
 }
 
+func TestDraftCarriesOnlyACounterpartyTaxIDWhoseCheckDigitAgrees(t *testing.T) {
+	bill := shopbrain.BookingBill{SellerTaxID: "0 5055 35003 47 1", BuyerTaxID: "0-5055-61004-72-2"}
+	for direction, want := range map[string]string{"purchase": "0505535003471", "sale": "0505561004722", "unknown": ""} {
+		draft := Draft{Advice: shopbrain.BookingAdvice{Direction: direction}}
+		draft.nameCounterparty(bill, billRead{})
+		if draft.CounterpartyTax != want {
+			t.Fatalf("%s: tax ID = %q, want %q", direction, draft.CounterpartyTax, want)
+		}
+	}
+	for _, value := range []string{"", "0505535003472", "050553500347", "0000000000000", "05055350034711"} {
+		if got := checkedTaxID(value); got != "" {
+			t.Fatalf("checkedTaxID(%q) = %q", value, got)
+		}
+	}
+	if checkedTaxID("๐๑๐๗๕๓๖๐๐๐๑๐๒") != "0107536000102" {
+		t.Fatal("Thai digits must be accepted")
+	}
+}
+
 func TestDraftAsksWhichTotalToBookWhenObservedAmountsDisagree(t *testing.T) {
 	d := DraftService{Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
 		if bill.TotalSatang != 0 || bill.VATSatang != nil || bill.SubtotalSatang != nil {

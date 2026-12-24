@@ -290,6 +290,23 @@ func samePrintedTaxID(left, right string) bool {
 	return a == b && printedTaxDigits.MatchString(a) && a != "0000000000000"
 }
 
+// checkedTaxID returns a printed Thai tax ID only when its check digit agrees,
+// so a misread digit never reaches a tax report.
+func checkedTaxID(value string) string {
+	id := printedTaxSeparators.Replace(thaiDigits(strings.TrimSpace(value)))
+	if !printedTaxDigits.MatchString(id) || id == "0000000000000" {
+		return ""
+	}
+	sum := 0
+	for i := range 12 {
+		sum += int(id[i]-'0') * (13 - i)
+	}
+	if (11-sum%11)%10 != int(id[12]-'0') {
+		return ""
+	}
+	return id
+}
+
 func limitFact(value string, maxChars int) string {
 	for i := range value {
 		if maxChars == 0 {
