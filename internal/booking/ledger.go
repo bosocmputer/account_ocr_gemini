@@ -177,6 +177,21 @@ func (r JournalReader) FindPaymentJournals(ctx context.Context, shopID, original
 	})
 }
 
+// FindByTaxInvoices returns the journals that already use one of these tax invoice numbers.
+func (r JournalReader) FindByTaxInvoices(ctx context.Context, shopID string, numbers []string) ([]LedgerJournal, error) {
+	cursor, err := r.journals.Find(ctx, bson.M{
+		"shopid": shopID, "deletedat": nil, "vats.vatdocno": bson.M{"$in": numbers},
+	}, options.Find().SetProjection(bson.M{
+		"_id": 0, "docno": 1, "documentref": 1, "debtaccounttype": 1, "creditor.code": 1, "vats.vatdocno": 1,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	var journals []LedgerJournal
+	err = cursor.All(ctx, &journals)
+	return journals, err
+}
+
 func (r JournalReader) findActiveByID(ctx context.Context, shopID, journalID string, fields bson.M) (LedgerJournal, error) {
 	// A secondary can still show a journal that was just revised or deleted.
 	primary, err := r.journals.Clone(options.Collection().SetReadPreference(readpref.Primary()))

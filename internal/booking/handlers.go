@@ -40,6 +40,7 @@ type Handlers struct {
 	OriginalAdjustment  func(context.Context, string, string) (LedgerJournal, error)
 	OriginalPayment     func(context.Context, string, string) (LedgerJournal, error)
 	PaymentJournals     func(context.Context, string, string, string, string) ([]LedgerJournal, error)
+	TaxInvoiceJournals  func(context.Context, string, []string) ([]LedgerJournal, error)
 	AttachmentReader    *EvidenceReader
 	OnLedgerConfirmed   func(shopID string)
 	DisablePosting      bool

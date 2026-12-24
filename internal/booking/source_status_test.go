@@ -11,6 +11,7 @@ import (
 
 	"github.com/bosocmputer/account_ocr_gemini/internal/shopbrain"
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func TestBookingSourceStatusesDistinguishIntakeAndActualDraftState(t *testing.T) {
@@ -108,5 +109,63 @@ func TestBookingSourceStatusesDistinguishIntakeAndActualDraftState(t *testing.T)
 	old, err := store.sourceStatuses(ctx, "shop-a", []string{"queued"}, map[string]Source{"queued": changed})
 	if err != nil || len(old) != 1 || old[0].Status != "not_queued" || old[0].JobID != "" {
 		t.Fatalf("the old version leaked into status: %+v %v", old, err)
+	}
+}
+
+func TestBookedInvoiceMarkFollowsTheLedgerRule(t *testing.T) {
+	document := func(direction, party, number string) []DocumentStatus {
+		return []DocumentStatus{{Number: number, Status: DraftReady, direction: direction, partyCode: party}}
+	}
+	journal := func(docNo, ref string, side int, creditor, number string) LedgerJournal {
+		return LedgerJournal{DocNo: docNo, DocumentRef: ref, PartyType: side, Creditor: LedgerParty{Code: creditor}, VAT: []LedgerVAT{{Number: number}}}
+	}
+	rows := []SourceStatus{
+		{GroupID: "copy", Documents: document("purchase", "AP1", "INV-1")},
+		{GroupID: "itself", Documents: document("purchase", "AP1", "INV-2")},
+		{GroupID: "other-creditor", Documents: document("purchase", "AP2", "INV-1")},
+		{GroupID: "sale", Documents: document("sale", "", "INV-3")},
+		{GroupID: "sale-with-purchase-number", Documents: document("sale", "", "INV-1")},
+		{GroupID: "no-creditor", Documents: document("purchase", "", "INV-1")},
+		{GroupID: "saving", Documents: []DocumentStatus{{Number: "INV-1", SaveAttemptID: "save", direction: "purchase", partyCode: "AP1"}}},
+	}
+	var asked []string
+	h := Handlers{TaxInvoiceJournals: func(_ context.Context, shop string, numbers []string) ([]LedgerJournal, error) {
+		asked = numbers
+		return []LedgerJournal{journal("JV-1", "original", 1, "AP1", "INV-1"), journal("JV-2", "itself", 1, "AP1", "INV-2"), journal("JV-3", "sold", 0, "", "INV-3")}, nil
+	}}
+	h.markBookedInvoices(context.Background(), "shop-a", rows)
+	if strings.Join(asked, " ") != "INV-1 INV-2 INV-3" {
+		t.Fatalf("asked for %v", asked)
+	}
+	want := map[string]string{"copy": "JV-1", "sale": "JV-3"}
+	for _, row := range rows {
+		if got := row.Documents[0].BookedDocNo; got != want[row.GroupID] {
+			t.Errorf("%s: booked as %q, want %q", row.GroupID, got, want[row.GroupID])
+		}
+	}
+	rows[0].Documents[0].BookedDocNo = ""
+	h.TaxInvoiceJournals = func(context.Context, string, []string) ([]LedgerJournal, error) { return nil, ErrInput }
+	h.markBookedInvoices(context.Background(), "shop-a", rows[:1])
+	if rows[0].Documents[0].BookedDocNo != "" {
+		t.Fatal("a failed lookup marked a bill")
+	}
+}
+
+func TestTaxInvoiceLookupStaysInTheShop(t *testing.T) {
+	s, ctx := testStore(t)
+	ledger := s.jobs.Database().Collection("invoice_test_ledger")
+	for _, row := range []bson.M{
+		{"shopid": "shop-a", "docno": "JV-1", "documentref": "g", "debtaccounttype": 1, "creditor": bson.M{"code": "AP1"}, "vats": bson.A{bson.M{"vatdocno": "INV-1"}}},
+		{"shopid": "shop-b", "docno": "JV-2", "vats": bson.A{bson.M{"vatdocno": "INV-1"}}},
+		{"shopid": "shop-a", "docno": "JV-3", "deletedat": time.Now(), "vats": bson.A{bson.M{"vatdocno": "INV-1"}}},
+		{"shopid": "shop-a", "docno": "JV-4", "vats": bson.A{bson.M{"vatdocno": "INV-10"}}},
+	} {
+		if _, err := ledger.InsertOne(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := NewJournalReader(ledger).FindByTaxInvoices(ctx, "shop-a", []string{"INV-1"})
+	if err != nil || len(got) != 1 || got[0].DocNo != "JV-1" || got[0].Creditor.Code != "AP1" || got[0].PartyType != 1 || got[0].DocumentRef != "g" || got[0].VAT[0].Number != "INV-1" {
+		t.Fatalf("invoice lookup: %+v %v", got, err)
 	}
 }

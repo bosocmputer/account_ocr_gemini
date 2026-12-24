@@ -2,7 +2,9 @@ package booking
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -28,6 +30,9 @@ type DocumentStatus struct {
 	Reason         string     `json:"reason,omitempty"`
 	SaveAttemptID  string     `json:"save_attempt_id,omitempty"`
 	AutoCheckUntil *time.Time `json:"auto_check_until,omitempty"`
+	BookedDocNo    string     `json:"booked_docno,omitempty"`
+
+	direction, partyCode string
 }
 
 type sourceStatusRequest struct {
@@ -63,7 +68,61 @@ func (h Handlers) sourceStatus(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	h.markBookedInvoices(ctx, req.ShopID, status)
 	c.JSON(http.StatusOK, status)
+}
+
+// markBookedInvoices names the journal that already uses a bill's tax invoice number.
+// It follows the ledger's own rule: a purchase number is unique per creditor, a sales
+// number is unique in the shop. A failed lookup leaves the list usable without the mark.
+func (h Handlers) markBookedInvoices(ctx context.Context, shopID string, status []SourceStatus) {
+	if h.TaxInvoiceJournals == nil {
+		return
+	}
+	var numbers []string
+	for _, row := range status {
+		for _, document := range row.Documents {
+			if document.checksInvoice() {
+				numbers = append(numbers, document.Number)
+			}
+		}
+	}
+	if len(numbers) == 0 {
+		return
+	}
+	slices.Sort(numbers)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	journals, err := h.TaxInvoiceJournals(ctx, shopID, slices.Compact(numbers))
+	if err != nil {
+		slog.Warn("booking_invoice_lookup_failed")
+		return
+	}
+	for i := range status {
+		for j := range status[i].Documents {
+			document := &status[i].Documents[j]
+			if !document.checksInvoice() {
+				continue
+			}
+			for _, journal := range journals {
+				if journal.DocumentRef != status[i].GroupID && document.sameInvoice(journal) {
+					document.BookedDocNo = journal.DocNo
+					break
+				}
+			}
+		}
+	}
+}
+
+func (d DocumentStatus) checksInvoice() bool {
+	return d.Number != "" && d.SaveAttemptID == "" && (d.direction == "sale" || d.direction == "purchase" && d.partyCode != "")
+}
+
+func (d DocumentStatus) sameInvoice(journal LedgerJournal) bool {
+	if (journal.PartyType == 1) != (d.direction == "purchase") || d.direction == "purchase" && journal.Creditor.Code != d.partyCode {
+		return false
+	}
+	return slices.ContainsFunc(journal.VAT, func(vat LedgerVAT) bool { return vat.Number == d.Number })
 }
 
 func (s *Store) sourceStatuses(ctx context.Context, shopID string, groups []string, sources map[string]Source) ([]SourceStatus, error) {
@@ -143,6 +202,7 @@ func (s *Store) statusDrafts(ctx context.Context, shopID string, ids []string) (
 	}
 	cursor, err := s.draftsCollection().Find(ctx, bson.M{"shopid": shopID, "_id": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{
 		"_id": 1, "state": 1, "reason": 1, "document_id": 1, "document_number": 1,
+		"advice.direction": 1, "advice.party_code": 1,
 	}))
 	if err != nil {
 		return nil, err
@@ -162,7 +222,8 @@ func documentProgress(job Job, documentID string, draft Draft) DocumentStatus {
 	if state == "" {
 		state = "draft_pending"
 	}
-	view := DocumentStatus{DocumentID: documentID, Number: draft.Number, Status: state, Reason: draft.Reason}
+	view := DocumentStatus{DocumentID: documentID, Number: draft.Number, Status: state, Reason: draft.Reason,
+		direction: draft.Advice.Direction, partyCode: draft.Advice.PartyCode}
 	if save := job.saveFor(documentID); save != nil {
 		view.Status, view.SaveAttemptID = save.State, save.ID
 		view.Reason = ""
