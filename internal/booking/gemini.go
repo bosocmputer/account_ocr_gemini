@@ -90,6 +90,7 @@ For a sale, use a revenue account for the goods or services. A tax account must 
 Candidate categories: 1 asset, 2 liability, 3 equity, 4 revenue, 5 expense.
 When VAT is observed separately and booked to a VAT account, use exactly vat_satang for the VAT lines. Omit VAT lines when the amount is missing or zero.
 When withholding is observed and split into a withholding account, use exactly withholding_satang for that amount and subtract it from the cash or bank settlement.
+Set certain to false on a line when no candidate clearly describes the billed item and you had to pick the nearest one. Spare parts, materials and goods belong in a purchase, inventory or supplies account, never in travel, consulting or fee accounts.
 Return no lines if these facts are insufficient. Do not add tax details, journal identifiers, a booking decision, names, or any fields outside the schema.`
 
 func (ocr *GeminiOCR) ProposeBooking(ctx context.Context, bill shopbrain.BookingBill, advice shopbrain.BookingAdvice) ([]shopbrain.BookingLine, error) {
@@ -116,9 +117,10 @@ func (ocr *GeminiOCR) ProposeBooking(ctx context.Context, bill shopbrain.Booking
 	}
 	var result struct {
 		Lines []struct {
-			Code   string `json:"account_code"`
-			Side   string `json:"side"`
-			Amount int64  `json:"amount_satang"`
+			Code    string `json:"account_code"`
+			Side    string `json:"side"`
+			Amount  int64  `json:"amount_satang"`
+			Certain *bool  `json:"certain"`
 		} `json:"lines"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
@@ -128,18 +130,20 @@ func (ocr *GeminiOCR) ProposeBooking(ctx context.Context, bill shopbrain.Booking
 	}
 	rows := make([]shopbrain.BookingLine, 0, len(result.Lines))
 	for _, line := range result.Lines {
-		rows = append(rows, shopbrain.BookingLine{Code: line.Code, Side: line.Side, AmountSatang: line.Amount})
+		rows = append(rows, shopbrain.BookingLine{Code: line.Code, Side: line.Side, AmountSatang: line.Amount,
+			Uncertain: line.Certain != nil && !*line.Certain})
 	}
 	return rows, nil
 }
 
 func bookingProposalSchema() *genai.Schema {
 	line := &genai.Schema{
-		Type: genai.TypeObject, Required: []string{"account_code", "side", "amount_satang"},
+		Type: genai.TypeObject, Required: []string{"account_code", "side", "amount_satang", "certain"},
 		Properties: map[string]*genai.Schema{
 			"account_code":  {Type: genai.TypeString},
 			"side":          {Type: genai.TypeString, Format: "enum", Enum: []string{"D", "C"}},
 			"amount_satang": {Type: genai.TypeInteger, Format: "int64"},
+			"certain":       {Type: genai.TypeBoolean, Description: "False when the account is only the nearest available choice."},
 		},
 	}
 	return &genai.Schema{

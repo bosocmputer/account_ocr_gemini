@@ -532,7 +532,7 @@ func TestDraftUsesExplicitTaxRatesWithoutShopHistory(t *testing.T) {
 		wantVAT, wantWHT                   string
 	}{
 		{"printed rates", "๗%", "3.00 %", "", DraftReady, DraftReady},
-		{"missing rates", "", "", "", DraftInformation, DraftInformation},
+		{"missing rates", "", "", "", DraftReady, DraftInformation},
 		{"amount mismatches the rate", "8%", "5%", "", DraftInformation, DraftInformation},
 		{"conflicting page rates", "7%", "3%", "8%", DraftInformation, DraftReady},
 		{"unverified rate text", "7-10%", "3 บาท", "", DraftInformation, DraftInformation},
@@ -624,9 +624,11 @@ func TestDraftUsesOnlyAnUnambiguousPrintedCounterpartyForItsDirection(t *testing
 }
 
 func TestDraftAsksWhichTotalToBookWhenObservedAmountsDisagree(t *testing.T) {
-	d := DraftService{Advise: func(context.Context, string, shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
-		t.Fatal("amount mismatch reached the booking decision")
-		return shopbrain.BookingAdvice{}, nil
+	d := DraftService{Advise: func(_ context.Context, _ string, bill shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
+		if bill.TotalSatang != 0 || bill.VATSatang != nil || bill.SubtotalSatang != nil {
+			t.Fatal("amount mismatch reached the booking decision")
+		}
+		return shopbrain.BookingAdvice{Direction: "purchase", PartyCode: "C1"}, nil
 	}}
 	base, vat := int64(10000), int64(700)
 	var draft Draft

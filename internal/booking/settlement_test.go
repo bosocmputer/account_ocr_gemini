@@ -142,7 +142,7 @@ func TestBookingReconcilesGrossOnlyFromMatchingPrintedParts(t *testing.T) {
 				t.Fatal(err)
 			}
 			d := DraftService{Advise: func(_ context.Context, _ string, got shopbrain.BookingBill) (shopbrain.BookingAdvice, error) {
-				if tc.reason != "" || got.TotalSatang != tc.wantGross {
+				if tc.reason != "" && got.TotalSatang != 0 || tc.reason == "" && got.TotalSatang != tc.wantGross {
 					t.Fatalf("unsafe amount reached proposal: %+v", got)
 				}
 				return settlementTestAdvice(got.TotalSatang), nil

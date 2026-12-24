@@ -2,6 +2,7 @@ package shopbrain
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type BookingBill struct {
 }
 
 type BookingLine struct {
+	// Uncertain marks an AI choice that did not clearly fit the billed item.
+	Uncertain    bool   `bson:"uncertain,omitempty" json:"uncertain,omitempty"`
 	Code         string `bson:"account_code" json:"account_code"`
 	Name         string `bson:"account_name" json:"account_name"`
 	Side         string `bson:"side" json:"side"`
@@ -99,7 +102,6 @@ func (b *Brain) AdviseBooking(bill BookingBill, items []KnowledgeItem) BookingAd
 		TaxID: party.tax, PartyCode: party.code, PartyKind: partyKind, Description: bill.Description,
 		DocFormat: answer.DocFormat, BillType: kind.Direction, Date: answer.Date,
 	}
-	answer.LaterComparisons = b.laterBookingComparisons(bill, basis, kind.Counterparty.Name)
 	if rule, overlap := chooseRule(items, basis); rule != nil {
 		answer.Source, answer.Rules = BookingRule, []BookingRuleRef{bookingRuleRef(*rule)}
 		answer.VAT, answer.WHT = rule.Data.VAT, rule.Data.WHT
@@ -108,12 +110,24 @@ func (b *Brain) AdviseBooking(bill BookingBill, items []KnowledgeItem) BookingAd
 			answer.Warnings = append(answer.Warnings, "มีกฎซ้อนกัน")
 		}
 	} else {
-		history := b.comparableHistory(bill, basis, kind.Counterparty.Name)
+		history := b.comparableHistory(bill, basis, kind.Counterparty.Name, false)
 		inclusiveReceipt := kind.Direction == "sale" && bill.VATSatang == nil && abbreviatedTaxInvoice(bill.DocumentType)
 		if inclusiveReceipt && len(history) == 0 && kind.Counterparty.Name == "" && kind.Counterparty.TaxID == "" {
 			history = b.abbreviatedTaxHistory(bill, answer.Date)
 		}
+		// Offices key old bills out of order, so the same party's entries dated
+		// after this bill still show how the shop books it.
+		later := false
+		if len(history) == 0 {
+			history = b.comparableHistory(bill, basis, kind.Counterparty.Name, true)
+			later = len(history) > 0
+		}
 		b.applyBookingHistory(&answer, bill, history)
+		if later {
+			answer.Warnings = append(answer.Warnings, "อ้างอิงจากรายการที่ลงวันที่หลังบิลใบนี้")
+		} else {
+			answer.LaterComparisons = b.laterBookingComparisons(bill, basis, kind.Counterparty.Name)
+		}
 		if answer.Source == BookingNoHistory {
 			answer.HistoryStatus = b.bookingHistoryStatus(bill, basis, kind.Counterparty.Name)
 		}
@@ -149,6 +163,9 @@ func (b *Brain) bookingDocFormat(label string) string {
 type bookingHistory struct {
 	entries []entry
 }
+
+// AbbreviatedTaxInvoice reports a tax invoice that cannot support input VAT.
+func AbbreviatedTaxInvoice(label string) bool { return abbreviatedTaxInvoice(label) }
 
 func abbreviatedTaxInvoice(label string) bool {
 	label = normalizeName(label)
@@ -315,7 +332,7 @@ func (b *Brain) bookingHistoryStatus(bill BookingBill, traits knowledgeBill, par
 	return "no_matching_example"
 }
 
-func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyName string) []bookingHistory {
+func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyName string, later bool) []bookingHistory {
 	payment := paymentKind(bill.Payment)
 	description := bookingDescription(bill.Description)
 	byShape := map[string]int{}
@@ -323,18 +340,19 @@ func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyN
 	seen := map[string]bool{}
 	for i := len(b.entries) - 1; i >= 0; i-- {
 		e := b.entries[i]
-		if seen[e.j.GuidFixed] || bookingExampleDate(e.j) == "" || bookingExampleDate(e.j) > traits.Date {
+		if seen[e.j.GuidFixed] || bookingExampleDate(e.j) == "" || (bookingExampleDate(e.j) > traits.Date) != later {
 			continue
 		}
 		score := bookingHistoryScore(e, bill, traits, partyName, payment, description)
-		if score == 0 || score < best || !completeBookingExample(e.j) {
+		// An entry dated after the bill needs the same party, not just similar items.
+		if score == 0 || later && score < 4 || score < best || !completeBookingExample(e.j) {
 			continue
 		}
 		if score > best {
 			best, ways, byShape = score, nil, map[string]int{}
 		}
 		seen[e.j.GuidFixed] = true
-		key := e.shape.fullKey()
+		key := b.sameCashKey(e)
 		index, ok := byShape[key]
 		if !ok {
 			index = len(ways)
@@ -343,7 +361,41 @@ func (b *Brain) comparableHistory(bill BookingBill, traits knowledgeBill, partyN
 		}
 		ways[index].entries = append(ways[index].entries, e)
 	}
+	for _, way := range ways {
+		preferUsualCash(way.entries)
+	}
 	return ways
+}
+
+// sameCashKey groups bookings that differ only in which cash-in-hand code was
+// picked. Duplicate codes with the same name are not two ways to book a bill.
+func (b *Brain) sameCashKey(e entry) string {
+	keys := make([]string, 0, len(e.lines))
+	cash := false
+	for _, line := range e.lines {
+		code := line.code
+		if name := normalizeName(b.chart[code].Name); name == normalizeName("เงินสดในมือ") {
+			code, cash = "cash:"+name, true
+		}
+		keys = append(keys, code+line.side)
+	}
+	if !cash {
+		return e.shape.fullKey()
+	}
+	sort.Strings(keys)
+	return strings.Join(slices.Compact(keys), "+") + "|" + vatKey(e.shape.VAT) + "|" + whtKey(e.shape.WHT)
+}
+
+// preferUsualCash moves the most frequent exact booking first; ties keep the
+// newest one, which is the order entries arrive in.
+func preferUsualCash(entries []entry) {
+	counts := map[string]int{}
+	for _, e := range entries {
+		counts[e.shape.fullKey()]++
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return counts[entries[i].shape.fullKey()] > counts[entries[j].shape.fullKey()]
+	})
 }
 
 func (b *Brain) laterBookingComparisons(bill BookingBill, traits knowledgeBill, partyName string) []BookingReference {
@@ -404,7 +456,7 @@ func (b *Brain) applyBookingHistory(answer *BookingAdvice, bill BookingBill, way
 		for _, way := range ways[:min(len(ways), 5)] {
 			answer.Options = append(answer.Options, BookingOption{
 				Payment: paymentKind(way.entries[0].j.AccountDescription),
-				Lines:   b.bookingLines(historyRule(way.entries), BookingBill{}), Refs: bookingReferences(way.entries),
+				Lines:   b.bookingLines(historyRule(way.entries), bill), Refs: bookingReferences(way.entries),
 			})
 		}
 	}
@@ -599,6 +651,11 @@ func BookingChartCandidates(accounts []Account, bill BookingBill, direction stri
 		}
 		if direction == "sale" && strings.Contains(a.Name, "รายได้") || direction == "purchase" && strings.Contains(a.Name, "ค่า") {
 			score++
+		}
+		// Goods are booked to purchase or sales accounts, whose names rarely say "ค่า".
+		if direction == "purchase" && a.Category == 5 && strings.HasPrefix(name, "ซื้อ") ||
+			direction == "sale" && a.Category == 4 && (strings.HasPrefix(name, "ขาย") || strings.HasPrefix(name, "รายได้")) {
+			score += 2
 		}
 		if strings.Contains(name, "เงินสดในมือ") ||
 			direction == "purchase" && strings.Contains(name, "เจ้าหนี้การค้า") ||

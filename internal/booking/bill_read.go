@@ -21,6 +21,8 @@ type billRead struct {
 	vatRate, whtRate                      printedTaxRate
 	netPayable, retention                 *int64
 	voucherGrossCalculated                bool
+	totalWasNet, vatRateCalculated        bool
+	conflicts                             map[string]bool
 	adjustment                            AdjustmentEvidence
 	payment                               PaymentEvidence
 	printedDate                           string
@@ -54,7 +56,8 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 	amounts := map[string]*int64{}
 	ambiguousAmounts := map[string]bool{}
 	parts := []string{}
-	facts := billRead{unreadable: pageCount == 0}
+	var subtotals []int64
+	facts := billRead{unreadable: pageCount == 0, conflicts: map[string]bool{}}
 	for index := 0; index < pageCount; index++ {
 		page, err := read(index)
 		if err != nil {
@@ -117,8 +120,11 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 			}
 			facts.totalReported = facts.totalReported || name == "total"
 			n, ok := parseObservedAmount(name, field.Text)
+			if ok && name == "subtotal" {
+				subtotals = append(subtotals, n)
+			}
 			if old := amounts[name]; !ok || (old != nil && *old != n) {
-				facts.amountConflict = true
+				facts.conflicts[name] = true
 				ambiguousAmounts[name] = true
 			} else {
 				amounts[name] = &n
@@ -148,6 +154,8 @@ func readBillFromPages(groupID string, pageCount int, read func(int) (ExtractedP
 	facts.netPayable, facts.retention = amounts["net_payable"], amounts["retention"]
 	facts.payment.Date = bill.Date
 	facts.printedDate = values["document_date"]
+	reconcileVAT(&bill, &facts, subtotals)
+	facts.amountConflict = len(facts.conflicts) > 0
 	if isPaymentVoucher(bill.DocumentType) {
 		normalizePaymentVoucher(&bill, &facts)
 	}

@@ -33,6 +33,7 @@ type TaxReview struct {
 	ExemptSatang      *int64   `bson:"exempt_satang,omitempty" json:"exempt_satang,omitempty"`
 	MultipleRates     bool     `bson:"multiple_rates,omitempty" json:"multiple_rates,omitempty"`
 	Rate              *float64 `bson:"rate,omitempty" json:"rate,omitempty"`
+	Note              string   `bson:"note,omitempty" json:"note,omitempty"`
 }
 
 type SettlementReview struct {
@@ -247,6 +248,59 @@ func (s DraftService) draftFromBill(ctx context.Context, draft *Draft, bill shop
 	return s.decide(ctx, draft, bill, facts)
 }
 
+// advise asks for a booking and resolves taxes that are printed on the bill but
+// do not necessarily belong in the journal.
+func (s DraftService) advise(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) (shopbrain.BookingAdvice, shopbrain.BookingBill, error) {
+	advice, err := s.Advise(ctx, draft.Source.ShopID, bill)
+	if err != nil {
+		return advice, bill, &ProcessingError{Code: "shop_knowledge_unavailable", Retryable: true}
+	}
+	var none int64
+	again := false
+	if advice.Direction == "purchase" && observedSatang(bill.VATSatang) > 0 && shopbrain.AbbreviatedTaxInvoice(bill.DocumentType) {
+		// An abbreviated tax invoice does not carry deductible input VAT.
+		draft.VAT.Note, again = taxNoteAbbreviatedInvoice, true
+		bill.VATSatang, bill.SubtotalSatang = &none, nil
+	}
+	if observedSatang(bill.WHTSatang) > 0 && advice.WHT == nil && !facts.withholdingDeducted(bill) {
+		draft.WHT.Note, again = taxNoteConfirmDeduction, true
+		bill.WHTSatang = &none
+	}
+	if again {
+		if advice, err = s.Advise(ctx, draft.Source.ShopID, bill); err != nil {
+			return advice, bill, &ProcessingError{Code: "shop_knowledge_unavailable", Retryable: true}
+		}
+	}
+	return advice, bill, nil
+}
+
+// identify keeps the document's party and direction when its amounts still
+// need a person, so the form does not start empty. Unsettled amounts are held
+// back so nothing can be priced from them.
+func (s DraftService) identify(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
+	if s.Advise == nil {
+		return nil
+	}
+	bill.TotalSatang, bill.SubtotalSatang, bill.VATSatang, bill.WHTSatang = 0, nil, nil, nil
+	advice, err := s.Advise(ctx, draft.Source.ShopID, bill)
+	if err != nil {
+		return &ProcessingError{Code: "shop_knowledge_unavailable", Retryable: true}
+	}
+	draft.Advice.Direction, draft.Advice.Date = advice.Direction, advice.Date
+	draft.Advice.PartyCode, draft.Advice.DocFormat = advice.PartyCode, advice.DocFormat
+	draft.nameCounterparty(bill, facts)
+	return nil
+}
+
+func (draft *Draft) nameCounterparty(bill shopbrain.BookingBill, facts billRead) {
+	switch {
+	case draft.Advice.Direction == "purchase" && !facts.sellerNameConflict:
+		draft.CounterpartyName = bill.SellerName
+	case draft.Advice.Direction == "sale" && !facts.buyerNameConflict:
+		draft.CounterpartyName = bill.BuyerName
+	}
+}
+
 func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.BookingBill, facts billRead) error {
 	switch {
 	case facts.mixed:
@@ -263,7 +317,7 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	case facts.amountConflict:
 		draft.State, draft.Reason = DraftInformation, "conflicting_amounts"
 		draft.Advice.Question = "พบยอดเงินต่างกันในเอกสารชุดนี้ กรุณายืนยันยอดสำหรับบันทึก"
-		return nil
+		return s.identify(ctx, draft, bill, facts)
 	case relatedAction(bill.DocumentType) != "":
 		draft.State, draft.Reason = DraftInformation, originalJournalRequired
 		draft.Advice.Question = "กรุณาเลือกรายการบัญชีเดิมที่เอกสารนี้อ้างถึง"
@@ -275,27 +329,28 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	case bill.TotalSatang <= 0:
 		draft.State, draft.Reason = DraftInformation, "missing_or_nonpositive_total"
 		draft.Advice.Question = "กรุณาตรวจยอดและชนิดรายการก่อนเลือกบัญชี"
-		return nil
+		return s.identify(ctx, draft, bill, facts)
 	case !consistentBillTotal(bill):
 		draft.State, draft.Reason = DraftInformation, "observed_total_needs_review"
 		draft.Advice.Question = "ยอดก่อนภาษีกับ VAT ไม่ตรงยอดรวม กรุณาตรวจยอดก่อนหัก ณ ที่จ่าย"
-		return nil
-	case !facts.settlementFits(bill.TotalSatang, bill.WHTSatang):
+		return s.identify(ctx, draft, bill, facts)
+	// Paid in full with withholding printed as a reminder is also consistent.
+	case !facts.settlementFits(bill.TotalSatang, bill.WHTSatang) && !facts.settlementFits(bill.TotalSatang, nil):
 		draft.State, draft.Reason = DraftInformation, "observed_settlement_needs_review"
 		draft.Advice.Question = "ยอดก่อนหักกับยอดสุทธิและยอดหักไม่สอดคล้องกัน กรุณาเทียบต้นฉบับก่อนลงบัญชี"
-		return nil
+		return s.identify(ctx, draft, bill, facts)
 	case observedSatang(facts.retention) > 0:
 		draft.State, draft.Reason = DraftInformation, "retention_requires_review"
 		draft.Advice.Question = "พบเงินประกันผลงาน กรุณายืนยันบัญชีเงินประกันและยอดสุทธิก่อนลงบัญชี"
-		return nil
+		return s.identify(ctx, draft, bill, facts)
 	case facts.printedDate != "" && bill.Date == "":
 		draft.State, draft.Reason = DraftInformation, "document_date_needs_confirmation"
 		draft.Advice.Question = "กรุณายืนยันวันที่บนต้นฉบับก่อนใช้กฎตามวันที่มีผล"
 		return nil
 	}
-	advice, err := s.Advise(ctx, draft.Source.ShopID, bill)
+	advice, bill, err := s.advise(ctx, draft, bill, facts)
 	if err != nil {
-		return &ProcessingError{Code: "shop_knowledge_unavailable", Retryable: true}
+		return err
 	}
 	if advice.Source == shopbrain.BookingNoHistory && s.LoadAccounts != nil {
 		accounts, err := s.LoadAccounts(ctx, draft.Source.ShopID)
@@ -319,12 +374,7 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 		}
 	}
 	draft.Advice = advice
-	switch {
-	case advice.Direction == "purchase" && !facts.sellerNameConflict:
-		draft.CounterpartyName = bill.SellerName
-	case advice.Direction == "sale" && !facts.buyerNameConflict:
-		draft.CounterpartyName = bill.BuyerName
-	}
+	draft.nameCounterparty(bill, facts)
 	switch {
 	case advice.Source == shopbrain.BookingMissing || advice.Source == shopbrain.BookingConflict:
 		draft.State, draft.Reason = DraftInformation, advice.Source
@@ -351,13 +401,20 @@ func (s DraftService) decide(ctx context.Context, draft *Draft, bill shopbrain.B
 	}
 	vatRate, whtRate := facts.vatRate.rate(vatHistory), facts.whtRate.rate(whtHistory)
 	exempt := observedSatang(draft.VAT.ExemptSatang)
-	if exempt >= 0 && taxMatches(draft.VAT, vatRate) &&
+	if draft.VAT.Note == taxNoteAbbreviatedInvoice {
+		draft.VAT.State = TaxNotApplicable
+	} else if exempt >= 0 && taxMatches(draft.VAT, vatRate) &&
 		*draft.VAT.BaseSatang+*draft.VAT.AmountSatang+exempt == bill.TotalSatang {
 		draft.VAT.State, draft.VAT.Rate = DraftReady, &vatRate
+		if facts.vatRateCalculated {
+			draft.VAT.Note = taxNoteRateCalculated
+		}
 	} else if draft.VAT.State == TaxNotApplicable && (vatHistory > 0 || vatRate > 0 || facts.vatRate.unclear) {
 		draft.VAT.State = DraftInformation
 	}
-	if !draft.WHT.MultipleRates && taxMatches(draft.WHT, whtRate) {
+	if draft.WHT.Note == taxNoteConfirmDeduction {
+		draft.WHT.State = DraftInformation
+	} else if !draft.WHT.MultipleRates && taxMatches(draft.WHT, whtRate) {
 		draft.WHT.State, draft.WHT.Rate = DraftReady, &whtRate
 	} else if draft.WHT.State == TaxNotApplicable && (whtHistory > 0 || whtRate > 0 || facts.whtRate.unclear) {
 		draft.WHT.State = DraftInformation

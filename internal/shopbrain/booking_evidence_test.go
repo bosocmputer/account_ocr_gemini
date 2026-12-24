@@ -110,12 +110,14 @@ func TestBookingHistoryUsesOriginalDateAndSkipsIncompleteEntries(t *testing.T) {
 	bill := bookingBillFixture()
 	bill.Date, bill.GroupID, bill.DocumentType = "2026-10-31", "october-source", "ใบสำคัญจ่าย"
 	opts := mechanicsOptions(day(10))
-	withoutExample := Build(m, []Journal{incomplete, future, otherFormat, otherPayee, missingLines}, images, 0, opts).AdviseBooking(bill, nil)
+	withoutExample := Build(m, []Journal{incomplete, otherFormat, otherPayee, missingLines}, images, 0, opts).AdviseBooking(bill, nil)
 	if withoutExample.Source != BookingNoHistory || withoutExample.HistoryStatus != "incomplete_example" || len(withoutExample.Refs) != 0 {
-		t.Fatalf("incomplete or future entries became eligible: %+v", withoutExample)
+		t.Fatalf("incomplete entries or another payee became eligible: %+v", withoutExample)
 	}
-	if len(withoutExample.LaterComparisons) != 1 || withoutExample.LaterComparisons[0].ID != future.GuidFixed || withoutExample.LaterComparisons[0].DocumentDate != "2026-11-30" {
-		t.Fatalf("only the complete comparable November entry should be available for review: %+v", withoutExample.LaterComparisons)
+	onlyLater := Build(m, []Journal{incomplete, future, otherFormat, otherPayee, missingLines}, images, 0, opts).AdviseBooking(bill, nil)
+	if onlyLater.Source != BookingHistory || len(onlyLater.Refs) != 1 || onlyLater.Refs[0].ID != future.GuidFixed || len(onlyLater.Warnings) == 0 ||
+		len(onlyLater.LaterComparisons) != 0 {
+		t.Fatalf("a bill keyed out of order should use the same payee's later entry and say so: %+v", onlyLater)
 	}
 	got := Build(m, []Journal{complete, incomplete, future, otherFormat}, images, 0, opts).AdviseBooking(bill, nil)
 	if got.Source != BookingHistory || len(got.Refs) != 1 || got.Refs[0].ID != complete.GuidFixed ||
@@ -208,6 +210,45 @@ func TestBookingAdviceReturnsBothWaysWhenPaymentHistoryConflicts(t *testing.T) {
 	got = b.AdviseBooking(bill, nil)
 	if got.Source != BookingHistory || !hasBookingAccount(got.Lines, "21000", 10700) {
 		t.Fatalf("printed settlement failed to disambiguate history: %+v", got)
+	}
+}
+
+func TestBookingTreatsDuplicateCashCodesAsOneWay(t *testing.T) {
+	m, _, images := fixture()
+	m.Accounts = append(m.Accounts, Account{Code: "11110", Name: "เงินสดในมือ", Category: 1}, Account{Code: "11119", Name: "เงินสดในมือ", Category: 1})
+	payee := creditor("C1", "0105500000001")
+	entryWith := func(id, account, cash string, d int) Journal {
+		j := purchase(id, d, payee, account, 100)
+		j.Details[2].AccountCode = cash
+		return j
+	}
+	bill := bookingBillFixture()
+	same := []Journal{entryWith("a", "51212", "11110", 3), entryWith("b", "51212", "11110", 4), entryWith("c", "51212", "11119", 5)}
+	got := Build(m, same, images, 0, mechanicsOptions(day(10))).AdviseBooking(bill, nil)
+	if got.Source != BookingHistory || len(got.Refs) != 3 || !hasBookingAccount(got.Lines, "11110", 10700) {
+		t.Fatalf("cash code choice must not block a known booking: %+v", got)
+	}
+	got = Build(m, append(same, entryWith("d", "53000", "11110", 6)), images, 0, mechanicsOptions(day(10))).AdviseBooking(bill, nil)
+	if got.Source != BookingConflict || len(got.Options) != 2 || len(got.Lines) != 0 {
+		t.Fatalf("a different item account still needs a person: %+v", got)
+	}
+	for _, option := range got.Options {
+		if !hasBookingAccount(option.Lines, "11110", 10700) {
+			t.Fatalf("options must carry the amounts to choose from: %+v", option)
+		}
+	}
+}
+
+func TestBookingCandidatesOfferPurchaseAccounts(t *testing.T) {
+	accounts := []Account{{Code: "goods", Name: "ซื้อสินค้า มี VAT", Category: 5}, {Code: "supplies", Name: "ซื้อวัสดุสิ้นเปลือง มี VAT", Category: 5}}
+	for i := range 40 {
+		accounts = append(accounts, Account{Code: fmt.Sprintf("a-expense-%02d", i), Name: "ค่าพาหนะ", Category: 5})
+	}
+	got := BookingChartCandidates(accounts, BookingBill{Description: "แผงควบคุมแอร์"}, "purchase")
+	for _, code := range []string{"goods", "supplies"} {
+		if !slices.ContainsFunc(got, func(row CodeName) bool { return row.Code == code }) {
+			t.Fatalf("purchase account %s is missing from %+v", code, got)
+		}
 	}
 }
 
