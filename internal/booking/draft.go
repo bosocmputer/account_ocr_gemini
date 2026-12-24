@@ -436,7 +436,10 @@ func (s DraftService) checkAdvisedPostingAccounts(ctx context.Context, shopID st
 	for i := range lines {
 		if name := posting[lines[i].Code]; name != "" {
 			lines[i].Name = name
-		} else if !slices.Contains(invalid, lines[i].Code) {
+			continue
+		}
+		lines[i].Unpostable = true
+		if !slices.Contains(invalid, lines[i].Code) {
 			invalid = append(invalid, lines[i].Code)
 		}
 	}

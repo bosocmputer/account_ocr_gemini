@@ -28,6 +28,7 @@ type BookingBill struct {
 type BookingLine struct {
 	// Uncertain marks an AI choice that did not clearly fit the billed item.
 	Uncertain    bool   `bson:"uncertain,omitempty" json:"uncertain,omitempty"`
+	Unpostable   bool   `bson:"unpostable,omitempty" json:"unpostable,omitempty"`
 	Code         string `bson:"account_code" json:"account_code"`
 	Name         string `bson:"account_name" json:"account_name"`
 	Side         string `bson:"side" json:"side"`
